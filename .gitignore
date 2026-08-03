@@ -1,0 +1,10 @@
+node_modules/
+dist/
+out/
+*.vsix
+.vscode-test/
+.DS_Store
+
+# 社内向け資料（非公開）
+README_INTERNAL.md
+演算コード提案ツール_要件定義書_INTERNAL.md

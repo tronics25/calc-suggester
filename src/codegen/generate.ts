@@ -1,0 +1,186 @@
+import { parseExpression, ParseError } from '../parser/parser';
+import { analyzeExpr, type ElementLookup } from '../parser/analyze';
+import type { Element, FormulaElement, FunctionElement, Range, UnregisteredElement } from '../model/types';
+import { effectiveAssumedValue } from '../model/types';
+import type { DataType } from '../model/dataTypes';
+import { C_TYPE_NAMES } from '../model/dataTypes';
+import { Fraction } from './fraction';
+import { PlanError, planFormula, type PlanContext } from './scalePlan';
+import { EvalError, evaluateFormula } from '../eval/evaluate';
+import { collectLeafValueNames } from '../eval/collectInputs';
+
+/** generateCode が要求する最小限のプロジェクトモデル操作の集合（ProjectModel はこれを満たす）。 */
+export interface GenerateModel extends ElementLookup {
+  getAllElements(): Element[];
+  detectFormulaCycle(): string[] | undefined;
+  getExpression(name: string): string;
+}
+
+export interface PreviewInput {
+  name: string;
+  unit?: string;
+  range: Range;
+  /** 現在の想定値（未設定なら値域の中央値）。コード提案画面のライブ入力欄の初期値に使う。 */
+  value: number;
+}
+
+export interface GenerateSuccess {
+  status: 'ok';
+  formulaName: string;
+  /** エディタへ挿入するC言語の1文（例: `int32_t omega = ...;`） */
+  statement: string;
+  resultType: DataType;
+  /** シリアライズされたスケール（分数"分子/分母"）。生成状態(FormulaGenerationState)として保存する想定 */
+  resultScale: string;
+  typeDiff?: { preferred: DataType; actual: DataType };
+  previewValue?: number;
+  previewError?: string;
+  /** ゼロ除算の可能性がある除算をif/elseで分岐したコードとして提案した場合 true。要フォールバック値の見直し。 */
+  hasZeroDivisionGuard: boolean;
+  /** この式が最終的に依存している末端の値要素一覧（コード提案画面でのライブ入力用）。 */
+  inputs: PreviewInput[];
+  /**
+   * 参照している式のうち、まだ「提案」されていないもの（FR-19）。生成はブロックしないが、
+   * これらの式についてもコード提案・挿入を行わないと、このコードが参照する変数が
+   * 実際には存在しないままになる点に注意が必要。
+   */
+  unproposedReferences: string[];
+}
+
+export interface GenerateBlocked {
+  status: 'blocked';
+  formulaName: string;
+  reason: 'not-a-formula' | 'parse-error' | 'unregistered' | 'cycle' | 'plan-error';
+  message: string;
+  unregistered?: UnregisteredElement[];
+  cycle?: string[];
+}
+
+export type GenerateResult = GenerateSuccess | GenerateBlocked;
+
+/**
+ * 式要素のコード提案を生成する（5.2節）。未登録要素が残っている場合・循環参照がある場合は
+ * 生成を保留する（FR-21, FR-09）。参照している式がまだコード提案・挿入されていない場合は、
+ * 生成をブロックはせず、その場で参照先のスケール・型を推定した上で続行し、その旨を
+ * `unproposedReferences` として警告的に返す（FR-19の「警告し、促す」という文言に沿った運用）。
+ * ただし参照先の式自体にエラー（未登録要素・関数選定不可・オーバーフロー等）があれば、
+ * それはそのままこの式の生成エラーとして伝播する。
+ */
+export function generateCode(formulaName: string, model: GenerateModel): GenerateResult {
+  const el = model.get(formulaName);
+  if (!el || el.kind !== 'formula') {
+    return { status: 'blocked', formulaName, reason: 'not-a-formula', message: `${formulaName} は式要素ではありません` };
+  }
+  const formula = el as FormulaElement;
+
+  let ast;
+  try {
+    ast = parseExpression(formula.expression);
+  } catch (e) {
+    const message = e instanceof ParseError ? e.message : String(e);
+    return { status: 'blocked', formulaName, reason: 'parse-error', message };
+  }
+
+  const analysis = analyzeExpr(ast, formulaName, model);
+  if (analysis.unregistered.length > 0) {
+    return {
+      status: 'blocked',
+      formulaName,
+      reason: 'unregistered',
+      message: `未登録の要素が残っているため生成を保留します: ${analysis.unregistered.map((u) => u.name).join(', ')}`,
+      unregistered: analysis.unregistered
+    };
+  }
+
+  const cycle = model.detectFormulaCycle();
+  if (cycle && cycle.includes(formulaName)) {
+    return {
+      status: 'blocked',
+      formulaName,
+      reason: 'cycle',
+      message: `式が循環参照しています: ${cycle.join(' -> ')}`,
+      cycle
+    };
+  }
+
+  const functionElements = model.getAllElements().filter((e): e is FunctionElement => e.kind === 'function');
+  const formulaTargetScale = Fraction.of(10n ** BigInt(Math.max(0, formula.requiredPrecision)));
+  const ctx: PlanContext = {
+    lookup: model,
+    getGenerationState: (name) => {
+      const referenced = model.get(name);
+      return referenced && referenced.kind === 'formula' ? referenced.generationState : undefined;
+    },
+    functionElements,
+    formulaTargetScale,
+    formulaExprCache: new Map(),
+    zeroDivisionGuards: [],
+    usedNames: new Set(model.getAllElements().map((e) => e.name)),
+    nextTempIndex: 1,
+    planningStack: new Set([formulaName]),
+    notYetProposedReferences: new Set()
+  };
+
+  let planResult;
+  try {
+    planResult = planFormula(ast, formula.preferredDataType, ctx);
+  } catch (e) {
+    const message = e instanceof PlanError ? e.message : String(e);
+    return { status: 'blocked', formulaName, reason: 'plan-error', message };
+  }
+
+  const { node, typeDiff } = planResult;
+
+  // ゼロ除算の可能性がある除算は、if/elseで安全に分岐する中間変数の宣言・代入文として
+  // 事前に出力する（要件には無いが、C言語のゼロ除算は未定義動作となるため安全側に倒す）。
+  const guardStatements = ctx.zeroDivisionGuards.map((g) => {
+    const t = C_TYPE_NAMES[g.type];
+    return (
+      `${t} ${g.tempName};\n` +
+      `if (${g.conditionOperandCode} != 0) {\n` +
+      `    ${g.tempName} = ${g.safeExprCode};\n` +
+      `} else {\n` +
+      `    ${g.tempName} = 0; /* TODO: ゼロ除算時の代替値を検討してください */\n` +
+      `}`
+    );
+  });
+  const finalStatement = `${C_TYPE_NAMES[node.type]} ${formulaName} = ${node.code};`;
+  const statement = [...guardStatements, finalStatement].join('\n');
+
+  let previewValue: number | undefined;
+  let previewError: string | undefined;
+  try {
+    const evaluated = evaluateFormula(formulaName, model);
+    if (Number.isFinite(evaluated)) {
+      previewValue = evaluated;
+    } else {
+      // NaN/Infinityは「値」型としては表示できてしまうが計算失敗を意味するため、明示的なエラーとして扱う
+      previewError = `計算結果が数値になりません（${evaluated}）。想定値が関数の定義域外である可能性があります（例: sqrtに負の値、asin/acosに-1〜1の範囲外の値等）。`;
+    }
+  } catch (e) {
+    previewError = e instanceof EvalError ? e.message : String(e);
+  }
+
+  const inputs: PreviewInput[] = [...collectLeafValueNames(formulaName, model)].map((name) => {
+    const valueEl = model.get(name);
+    if (!valueEl || valueEl.kind !== 'value') {
+      // 理論上到達しないはず（collectLeafValueNamesは値要素のみを集める）
+      return { name, range: { min: 0, max: 0 }, value: 0 };
+    }
+    return { name, unit: valueEl.unit, range: valueEl.range, value: effectiveAssumedValue(valueEl) };
+  });
+
+  return {
+    status: 'ok',
+    formulaName,
+    statement,
+    resultType: node.type,
+    resultScale: node.scale.toString(),
+    typeDiff,
+    previewValue,
+    inputs,
+    previewError,
+    hasZeroDivisionGuard: ctx.zeroDivisionGuards.length > 0,
+    unproposedReferences: [...ctx.notYetProposedReferences]
+  };
+}

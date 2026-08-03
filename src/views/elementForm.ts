@@ -1,0 +1,468 @@
+import * as vscode from 'vscode';
+import type { ProjectModel } from '../model/projectModel';
+import type { Component, Element, ElementKind, MathFunctionKind } from '../model/types';
+import type { DataType } from '../model/dataTypes';
+import { ALL_DATA_TYPES } from '../model/dataTypes';
+import { MATH_FUNCTION_ALIASES, MATH_FUNCTION_KINDS } from '../model/types';
+import { isValidCIdentifier, validateElement } from '../model/validation';
+
+export interface ElementFormOptions {
+  mode: 'create' | 'edit';
+  /** create時: 未登録要素からその場で登録する場合の初期名・種別候補 */
+  initialName?: string;
+  initialKind?: ElementKind;
+  element?: Element;
+  defaultComponentId: string;
+}
+
+function nonce(): string {
+  let text = '';
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  for (let i = 0; i < 32; i++) text += chars.charAt(Math.floor(Math.random() * chars.length));
+  return text;
+}
+
+function esc(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function dataTypeOptions(selected: DataType | undefined): string {
+  return ALL_DATA_TYPES.map((t) => `<option value="${t}" ${t === selected ? 'selected' : ''}>${t}</option>`).join('');
+}
+
+function mathFunctionOptions(selected: MathFunctionKind | undefined): string {
+  return MATH_FUNCTION_KINDS.map((k) => `<option value="${k}" ${k === selected ? 'selected' : ''}>${k}</option>`).join('');
+}
+
+function componentOptions(components: Component[], selected: string): string {
+  return components
+    .map((c) => c.id)
+    .sort()
+    .map((id) => `<option value="${esc(id)}" ${id === selected ? 'selected' : ''}>${id === '' ? '(プロジェクトルート)' : esc(id)}</option>`)
+    .join('');
+}
+
+/** 計算式の入力補完（FR-07, AC-09）の候補一覧。登録済みの値/式/関数名に加え、数学関数の記法(sin, sqrt等)・円周率定数も含める。 */
+function buildAutocompleteCandidates(model: ProjectModel): { name: string; kind: string }[] {
+  const candidates: { name: string; kind: string }[] = [];
+  for (const el of model.getAllElements()) {
+    if (el.kind === 'value') candidates.push({ name: el.name, kind: '値' });
+    else if (el.kind === 'formula') candidates.push({ name: el.name, kind: '式' });
+    else if (el.kind === 'function') candidates.push({ name: el.name, kind: '関数' });
+  }
+  for (const alias of Object.keys(MATH_FUNCTION_ALIASES)) {
+    candidates.push({ name: alias, kind: '数学関数' });
+  }
+  candidates.push({ name: 'PI', kind: '定数' });
+  return candidates;
+}
+
+function renderHtml(webview: vscode.Webview, model: ProjectModel, options: ElementFormOptions): string {
+  const csp = webview.cspSource;
+  const n = nonce();
+  const el = options.element;
+  const kind = el?.kind ?? options.initialKind ?? 'value';
+  const name = el?.name ?? options.initialName ?? '';
+  const componentId = el?.componentId ?? options.defaultComponentId;
+  const isEdit = options.mode === 'edit';
+
+  const value = el?.kind === 'value' ? el : undefined;
+  const formula = el?.kind === 'formula' ? el : undefined;
+  const fn = el?.kind === 'function' ? el : undefined;
+
+  return `<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${csp} 'unsafe-inline'; script-src 'nonce-${n}';">
+<style>
+  body { font-family: var(--vscode-font-family); padding: 12px 16px; color: var(--vscode-foreground); }
+  label { display: block; margin-top: 10px; font-size: 12px; opacity: 0.85; }
+  input[type=text], input[type=number], select, textarea {
+    width: 100%; box-sizing: border-box; padding: 4px 6px; margin-top: 2px;
+    background: var(--vscode-input-background); color: var(--vscode-input-foreground);
+    border: 1px solid var(--vscode-input-border, transparent);
+  }
+  textarea { min-height: 60px; font-family: var(--vscode-editor-font-family); }
+  .row { display: flex; gap: 12px; }
+  .row > div { flex: 1; }
+  fieldset { border: 1px solid var(--vscode-panel-border); margin-top: 14px; border-radius: 4px; }
+  legend { padding: 0 6px; }
+  .kindSection { display: none; }
+  .kindSection.active { display: block; }
+  #actions { margin-top: 16px; display: flex; gap: 8px; }
+  button {
+    padding: 6px 14px; border: none; border-radius: 2px; cursor: pointer;
+    background: var(--vscode-button-background); color: var(--vscode-button-foreground);
+  }
+  button.secondary { background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground); }
+  #error { color: var(--vscode-errorForeground); margin-top: 8px; white-space: pre-wrap; }
+  .autocomplete-wrap { position: relative; }
+  .autocomplete-list {
+    position: absolute; z-index: 10; left: 0; right: 0; top: 100%;
+    background: var(--vscode-editorSuggestWidget-background, var(--vscode-editor-background));
+    border: 1px solid var(--vscode-editorSuggestWidget-border, var(--vscode-panel-border));
+    max-height: 160px; overflow-y: auto; display: none; border-radius: 0 0 3px 3px;
+  }
+  .autocomplete-item { padding: 3px 8px; cursor: pointer; display: flex; justify-content: space-between; gap: 8px; font-size: 12px; }
+  .autocomplete-item.active, .autocomplete-item:hover {
+    background: var(--vscode-editorSuggestWidget-selectedBackground, var(--vscode-list-activeSelectionBackground));
+  }
+  .autocomplete-kind { opacity: 0.65; }
+</style>
+</head>
+<body>
+  <h2>${isEdit ? '要素を編集' : '要素を追加'}</h2>
+
+  <label>要素名（C言語の識別子として有効な名前）</label>
+  <input type="text" id="name" value="${esc(name)}" ${isEdit ? 'readonly' : ''} />
+
+  <label>種別</label>
+  <select id="kind" ${isEdit ? 'disabled' : ''}>
+    <option value="value" ${kind === 'value' ? 'selected' : ''}>値</option>
+    <option value="formula" ${kind === 'formula' ? 'selected' : ''}>式</option>
+    <option value="function" ${kind === 'function' ? 'selected' : ''}>関数</option>
+  </select>
+
+  <label>コンポーネント</label>
+  <select id="componentId">${componentOptions(model.getComponents(), componentId)}</select>
+
+  <fieldset id="section-value" class="kindSection">
+    <legend>値</legend>
+    <label>単位（無次元の場合は空欄）</label>
+    <input type="text" id="v-unit" value="${esc(value?.unit ?? '')}" />
+    <div class="row">
+      <div><label>値域 最小</label><input type="number" id="v-min" value="${value?.range.min ?? 0}" /></div>
+      <div><label>値域 最大</label><input type="number" id="v-max" value="${value?.range.max ?? 100}" /></div>
+    </div>
+    <label>データ型</label>
+    <select id="v-dataType">${dataTypeOptions(value?.dataType ?? 'INT32')}</select>
+    <label>スケール係数</label>
+    <input type="number" id="v-scale" value="${value?.scale ?? 1}" step="any" />
+    <label>想定値（プレビュー用、値域内。任意項目、空欄なら値域の中央値を使用）</label>
+    <input type="number" id="v-assumedValue" value="${value?.assumedValue ?? ''}" step="any" placeholder="（空欄可）値域の中央値を使用" />
+  </fieldset>
+
+  <fieldset id="section-formula" class="kindSection">
+    <legend>式</legend>
+    <label>計算式（例: sqrt(x^2 + y^2) * omega。入力中に要素名・関数名を補完候補として表示します）</label>
+    <div class="autocomplete-wrap">
+      <textarea id="f-expression">${esc(formula?.expression ?? '')}</textarea>
+      <div class="autocomplete-list" id="f-expression-suggest"></div>
+    </div>
+    <div class="row">
+      <div><label>要求精度（小数第何位まで）</label><input type="number" id="f-precision" value="${formula?.requiredPrecision ?? 6}" min="0" /></div>
+      <div><label>単位（無次元の場合は空欄）</label><input type="text" id="f-unit" value="${esc(formula?.unit ?? '')}" /></div>
+    </div>
+    <label>希望データ型</label>
+    <select id="f-dataType">${dataTypeOptions(formula?.preferredDataType ?? 'INT32')}</select>
+  </fieldset>
+
+  <fieldset id="section-function" class="kindSection">
+    <legend>関数</legend>
+    <label>対応する数学関数</label>
+    <select id="fn-mathFunction">${mathFunctionOptions(fn?.mathFunction ?? 'sqrt')}</select>
+    <div class="row">
+      <div><label>引数の型</label><select id="fn-argType">${dataTypeOptions(fn?.argType ?? 'INT32')}</select></div>
+      <div><label>引数の単位（任意）</label><input type="text" id="fn-argUnit" value="${esc(fn?.argUnit ?? '')}" /></div>
+    </div>
+    <div class="row">
+      <div><label>引数の倍率</label><input type="number" id="fn-argScale" value="${fn?.argScale ?? 1}" step="any" /></div>
+      <div><label>引数の有効範囲 最小</label><input type="number" id="fn-argMin" value="${fn?.argRange.min ?? 0}" /></div>
+      <div><label>引数の有効範囲 最大</label><input type="number" id="fn-argMax" value="${fn?.argRange.max ?? 1000000}" /></div>
+    </div>
+    <div class="row">
+      <div><label>戻り値の型</label><select id="fn-returnType">${dataTypeOptions(fn?.returnType ?? 'INT32')}</select></div>
+      <div><label>戻り値の単位（任意）</label><input type="text" id="fn-returnUnit" value="${esc(fn?.returnUnit ?? '')}" /></div>
+      <div><label>戻り値の倍率</label><input type="number" id="fn-returnScale" value="${fn?.returnScale ?? 1}" step="any" /></div>
+    </div>
+    <label>精度</label>
+    <input type="number" id="fn-precision" value="${fn?.precision ?? 6}" />
+  </fieldset>
+
+  <div id="error"></div>
+  <div id="actions">
+    <button id="save">保存</button>
+    <button id="cancel" class="secondary">キャンセル</button>
+  </div>
+
+<script nonce="${n}">
+  const vscode = acquireVsCodeApi();
+
+  // --- 入力補完（FR-07, AC-09） ---
+  const AUTOCOMPLETE_CANDIDATES = ${JSON.stringify(buildAutocompleteCandidates(model))};
+
+  function setupAutocomplete(textareaId, listId) {
+    const textarea = document.getElementById(textareaId);
+    const list = document.getElementById(listId);
+    let activeIndex = -1;
+    let currentMatches = [];
+    let wordStart = 0;
+
+    function currentWordEnd() {
+      return textarea.selectionStart;
+    }
+
+    function computeWordStart(end) {
+      let start = end;
+      while (start > 0 && /[A-Za-z0-9_]/.test(textarea.value[start - 1])) start--;
+      return start;
+    }
+
+    function hide() {
+      list.style.display = 'none';
+      list.innerHTML = '';
+      activeIndex = -1;
+      currentMatches = [];
+    }
+
+    function render() {
+      list.innerHTML = '';
+      currentMatches.forEach((c, i) => {
+        const item = document.createElement('div');
+        item.className = 'autocomplete-item' + (i === activeIndex ? ' active' : '');
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = c.name;
+        const kindSpan = document.createElement('span');
+        kindSpan.className = 'autocomplete-kind';
+        kindSpan.textContent = c.kind;
+        item.appendChild(nameSpan);
+        item.appendChild(kindSpan);
+        item.addEventListener('mousedown', (e) => {
+          e.preventDefault();
+          applySuggestion(c.name);
+        });
+        list.appendChild(item);
+      });
+      list.style.display = currentMatches.length > 0 ? 'block' : 'none';
+    }
+
+    function applySuggestion(name) {
+      const end = currentWordEnd();
+      const value = textarea.value;
+      textarea.value = value.slice(0, wordStart) + name + value.slice(end);
+      const newPos = wordStart + name.length;
+      textarea.selectionStart = textarea.selectionEnd = newPos;
+      hide();
+      textarea.focus();
+    }
+
+    function updateSuggestions() {
+      const end = currentWordEnd();
+      wordStart = computeWordStart(end);
+      const word = textarea.value.slice(wordStart, end);
+      if (!word) {
+        hide();
+        return;
+      }
+      const lower = word.toLowerCase();
+      currentMatches = AUTOCOMPLETE_CANDIDATES.filter((c) => c.name.toLowerCase().startsWith(lower)).slice(0, 20);
+      activeIndex = currentMatches.length > 0 ? 0 : -1;
+      render();
+    }
+
+    textarea.addEventListener('input', updateSuggestions);
+    textarea.addEventListener('click', updateSuggestions);
+    textarea.addEventListener('keydown', (e) => {
+      if (list.style.display !== 'block') return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        activeIndex = Math.min(activeIndex + 1, currentMatches.length - 1);
+        render();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        activeIndex = Math.max(activeIndex - 1, 0);
+        render();
+      } else if ((e.key === 'Enter' || e.key === 'Tab') && activeIndex >= 0) {
+        e.preventDefault();
+        applySuggestion(currentMatches[activeIndex].name);
+      } else if (e.key === 'Escape') {
+        hide();
+      }
+    });
+    textarea.addEventListener('blur', () => {
+      // クリックでの選択を先に処理させるため少し遅延させてから閉じる
+      setTimeout(hide, 150);
+    });
+  }
+
+  setupAutocomplete('f-expression', 'f-expression-suggest');
+
+  const kindSelect = document.getElementById('kind');
+  function updateSections() {
+    for (const k of ['value','formula','function']) {
+      document.getElementById('section-' + k).classList.toggle('active', kindSelect.value === k);
+    }
+  }
+  kindSelect.addEventListener('change', updateSections);
+  updateSections();
+
+  document.getElementById('cancel').addEventListener('click', () => vscode.postMessage({ type: 'cancel' }));
+
+  document.getElementById('save').addEventListener('click', () => {
+    const kind = kindSelect.value;
+    const name = document.getElementById('name').value.trim();
+    const componentId = document.getElementById('componentId').value;
+    let payload = { kind, name, componentId };
+
+    if (kind === 'value') {
+      const assumedValueRaw = document.getElementById('v-assumedValue').value.trim();
+      payload = Object.assign(payload, {
+        unit: document.getElementById('v-unit').value.trim() || undefined,
+        range: { min: Number(document.getElementById('v-min').value), max: Number(document.getElementById('v-max').value) },
+        dataType: document.getElementById('v-dataType').value,
+        scale: Number(document.getElementById('v-scale').value),
+        assumedValue: assumedValueRaw === '' ? undefined : Number(assumedValueRaw)
+      });
+    } else if (kind === 'formula') {
+      payload = Object.assign(payload, {
+        expression: document.getElementById('f-expression').value,
+        requiredPrecision: Number(document.getElementById('f-precision').value),
+        unit: document.getElementById('f-unit').value.trim() || undefined,
+        preferredDataType: document.getElementById('f-dataType').value
+      });
+    } else if (kind === 'function') {
+      payload = Object.assign(payload, {
+        mathFunction: document.getElementById('fn-mathFunction').value,
+        argType: document.getElementById('fn-argType').value,
+        argUnit: document.getElementById('fn-argUnit').value.trim() || undefined,
+        argScale: Number(document.getElementById('fn-argScale').value),
+        argRange: { min: Number(document.getElementById('fn-argMin').value), max: Number(document.getElementById('fn-argMax').value) },
+        returnType: document.getElementById('fn-returnType').value,
+        returnUnit: document.getElementById('fn-returnUnit').value.trim() || undefined,
+        returnScale: Number(document.getElementById('fn-returnScale').value),
+        precision: Number(document.getElementById('fn-precision').value)
+      });
+    }
+
+    vscode.postMessage({ type: 'save', payload });
+  });
+
+  window.addEventListener('message', (event) => {
+    const msg = event.data;
+    if (msg.type === 'error') {
+      document.getElementById('error').textContent = msg.message;
+    }
+  });
+</script>
+</body>
+</html>`;
+}
+
+export function openElementForm(
+  panelContext: vscode.ExtensionContext,
+  model: ProjectModel,
+  onSaved: (name: string) => void,
+  options: ElementFormOptions
+): void {
+  const panel = vscode.window.createWebviewPanel(
+    'calcSuggester.elementForm',
+    options.mode === 'edit' ? `要素を編集: ${options.element?.name}` : '要素を追加',
+    vscode.ViewColumn.Beside,
+    { enableScripts: true, retainContextWhenHidden: true }
+  );
+  panelContext.subscriptions.push(panel);
+
+  panel.webview.html = renderHtml(panel.webview, model, options);
+
+  panel.webview.onDidReceiveMessage((msg: { type: string; payload?: Record<string, unknown> }) => {
+    if (msg.type === 'cancel') {
+      panel.dispose();
+      return;
+    }
+    if (msg.type !== 'save' || !msg.payload) return;
+
+    const payload = msg.payload as { kind: ElementKind; name: string; componentId: string } & Record<string, unknown>;
+    const name = String(payload.name || '').trim();
+
+    if (!name) {
+      panel.webview.postMessage({ type: 'error', message: '要素名を入力してください。' });
+      return;
+    }
+    if (!isValidCIdentifier(name)) {
+      panel.webview.postMessage({
+        type: 'error',
+        message: '要素名はC言語の識別子として有効な名前にしてください（英数字とアンダースコア、先頭は数字不可、予約語不可）。'
+      });
+      return;
+    }
+    if (options.mode === 'create') {
+      const conflict = model.checkNameConflict(name);
+      if (conflict) {
+        panel.webview.postMessage({
+          type: 'error',
+          message: `要素名 '${name}' は既にコンポーネント '${conflict.existingComponentId || '(プロジェクトルート)'}' の${conflict.existingKind}要素として登録されています。既存のものを再利用してください（FR-13）。`
+        });
+        return;
+      }
+    }
+
+    try {
+      const element = buildElement(payload, name);
+      const validationError = validateElement(element);
+      if (validationError) {
+        panel.webview.postMessage({ type: 'error', message: validationError });
+        return;
+      }
+      model.upsertElement(element);
+
+      if (element.kind === 'formula') {
+        const cycle = model.detectFormulaCycle();
+        if (cycle && cycle.includes(name)) {
+          void vscode.window.showErrorMessage(`式が循環参照しています（保存はされています）: ${cycle.join(' -> ')}（FR-09）`);
+        }
+      }
+
+      onSaved(name);
+      panel.dispose();
+    } catch (e) {
+      panel.webview.postMessage({ type: 'error', message: e instanceof Error ? e.message : String(e) });
+    }
+  }, undefined, panelContext.subscriptions);
+}
+
+function buildElement(payload: Record<string, unknown>, name: string): Element {
+  const componentId = String(payload.componentId ?? '');
+  const kind = payload.kind as ElementKind;
+
+  if (kind === 'value') {
+    return {
+      kind: 'value',
+      name,
+      componentId,
+      unit: payload.unit as string | undefined,
+      range: payload.range as { min: number; max: number },
+      dataType: payload.dataType as DataType,
+      scale: Number(payload.scale),
+      assumedValue: payload.assumedValue === undefined ? undefined : Number(payload.assumedValue)
+    };
+  }
+  if (kind === 'formula') {
+    return {
+      kind: 'formula',
+      name,
+      componentId,
+      expression: String(payload.expression ?? ''),
+      requiredPrecision: Number(payload.requiredPrecision),
+      unit: payload.unit as string | undefined,
+      preferredDataType: payload.preferredDataType as DataType
+    };
+  }
+  if (kind === 'function') {
+    return {
+      kind: 'function',
+      name,
+      componentId,
+      mathFunction: payload.mathFunction as MathFunctionKind,
+      argType: payload.argType as DataType,
+      argUnit: payload.argUnit as string | undefined,
+      argScale: Number(payload.argScale),
+      argRange: payload.argRange as { min: number; max: number },
+      returnType: payload.returnType as DataType,
+      returnUnit: payload.returnUnit as string | undefined,
+      returnScale: Number(payload.returnScale),
+      precision: Number(payload.precision)
+    };
+  }
+  throw new Error(`不明な種別です: ${String(kind)}`);
+}

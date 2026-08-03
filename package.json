@@ -1,0 +1,90 @@
+{
+  "name": "calc-suggester",
+  "displayName": "固定小数点演算コード提案ツール",
+  "description": "C言語向け固定小数点演算コード提案ツール（要求精度を満たしオーバーフローを回避した固定小数点演算コードの提案）",
+  "version": "0.0.1",
+  "private": true,
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "calcSuggester",
+          "title": "演算コード提案",
+          "icon": "resources/activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "calcSuggester": [
+        {
+          "id": "calcSuggester.elements",
+          "name": "要素"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "calcSuggester.elements",
+        "contents": "登録済みの要素がありません。\n[要素を追加](command:calcSuggester.addElement)\n\nまずはフォルダをコンポーネントとして登録してください。\n[このフォルダをコンポーネントとして登録](command:calcSuggester.registerComponent)"
+      }
+    ],
+    "commands": [
+      { "command": "calcSuggester.refresh", "title": "再読み込み", "category": "演算コード提案", "icon": "$(refresh)" },
+      { "command": "calcSuggester.addElement", "title": "要素を追加", "category": "演算コード提案", "icon": "$(add)" },
+      { "command": "calcSuggester.editElement", "title": "要素を編集", "category": "演算コード提案", "icon": "$(edit)" },
+      { "command": "calcSuggester.deleteElement", "title": "要素を削除", "category": "演算コード提案", "icon": "$(trash)" },
+      { "command": "calcSuggester.suggestCode", "title": "コードを提案", "category": "演算コード提案", "icon": "$(lightbulb)" },
+      { "command": "calcSuggester.setBookmarkAtCursor", "title": "ブックマーク位置をエディタで選択...", "category": "演算コード提案", "icon": "$(bookmark)" },
+      { "command": "calcSuggester.registerComponent", "title": "このフォルダをコンポーネントとして登録", "category": "演算コード提案" },
+      { "command": "calcSuggester.exportProject", "title": "登録内容をエクスポート", "category": "演算コード提案" },
+      { "command": "calcSuggester.importProject", "title": "登録内容をインポート", "category": "演算コード提案" },
+      { "command": "calcSuggester.changeSortOrder", "title": "並び替え / グループ表示を変更", "category": "演算コード提案", "icon": "$(list-ordered)" },
+      { "command": "calcSuggester.goToBookmark", "title": "ブックマーク位置を開く", "category": "演算コード提案" },
+      { "command": "calcSuggester.editField", "title": "この項目を編集", "category": "演算コード提案", "icon": "$(edit)" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "calcSuggester.addElement", "when": "view == calcSuggester.elements", "group": "navigation@1" },
+        { "command": "calcSuggester.changeSortOrder", "when": "view == calcSuggester.elements", "group": "navigation@2" },
+        { "command": "calcSuggester.refresh", "when": "view == calcSuggester.elements", "group": "navigation@3" },
+        { "command": "calcSuggester.exportProject", "when": "view == calcSuggester.elements", "group": "9_export" },
+        { "command": "calcSuggester.importProject", "when": "view == calcSuggester.elements", "group": "9_export" }
+      ],
+      "view/item/context": [
+        { "command": "calcSuggester.editElement", "when": "view == calcSuggester.elements && viewItem =~ /^element-/", "group": "inline@1" },
+        { "command": "calcSuggester.suggestCode", "when": "view == calcSuggester.elements && viewItem == element-formula", "group": "inline@2" },
+        { "command": "calcSuggester.deleteElement", "when": "view == calcSuggester.elements && viewItem =~ /^element-/", "group": "inline@3" },
+        { "command": "calcSuggester.setBookmarkAtCursor", "when": "view == calcSuggester.elements && viewItem =~ /^element-/", "group": "1_bookmark" },
+        { "command": "calcSuggester.goToBookmark", "when": "view == calcSuggester.elements && viewItem =~ /^element-/", "group": "1_bookmark" },
+        { "command": "calcSuggester.deleteElement", "when": "view == calcSuggester.elements && viewItem =~ /^element-/", "group": "9_delete" },
+        { "command": "calcSuggester.editField", "when": "view == calcSuggester.elements && viewItem == editableDetail", "group": "inline@1" }
+      ],
+      "explorer/context": [
+        { "command": "calcSuggester.registerComponent", "when": "explorerResourceIsFolder", "group": "7_calcSuggester" }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "npm run typecheck && node esbuild.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "watch": "node esbuild.js --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "package": "vsce package --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.9.2",
+    "esbuild": "^0.23.0",
+    "typescript": "^5.5.4",
+    "vitest": "^2.0.5"
+  }
+}
