@@ -21,7 +21,9 @@ C言語向けに、要求精度を満たしオーバーフローを回避した�
 
 ## インストール
 
-`.vsix` パッケージをビルドして、VSCodeの拡張機能ビュー右上の「...」→「VSIXからのインストール...」でインストールしてください。
+[Releases](https://github.com/tronics25/calc-suggester/releases) から `.vsix` ファイルをダウンロードし、VSCodeの拡張機能ビュー右上の「...」→「VSIXからのインストール...」でインストールしてください。
+
+自分でビルドする場合:
 
 ```bash
 npm install
