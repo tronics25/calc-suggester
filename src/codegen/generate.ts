@@ -2,7 +2,7 @@ import { parseExpression, ParseError } from '../parser/parser';
 import { analyzeExpr, type ElementLookup } from '../parser/analyze';
 import { checkScopeViolations, type ScopeViolation } from '../parser/scopeCheck';
 import type { Element, FormulaElement, FunctionElement, ProjectSettings, Range, UnregisteredElement } from '../model/types';
-import { effectiveAssumedValue, isBlockPathVisibleFrom } from '../model/types';
+import { effectiveAssumedValue, isReferenceVisible } from '../model/types';
 import type { DataType } from '../model/dataTypes';
 import { C_TYPE_NAMES } from '../model/dataTypes';
 import { Fraction } from './fraction';
@@ -111,14 +111,15 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
     };
   }
 
-  // コードブロックの可視性チェック（無制限に入れ子可能。内側から外側は参照可、外側から内側は参照不可）。
-  const scopeViolations = checkScopeViolations(analysis, model, formula.blockPath);
+  // コードブロックの可視性チェック（Public要素・コンポーネント直下の要素はどこからでも参照可、
+  // Private要素は同じブロックの中からのみ参照可）。
+  const scopeViolations = checkScopeViolations(analysis, model, formula.blockName);
   if (scopeViolations.length > 0) {
     return {
       status: 'blocked',
       formulaName,
       reason: 'scope-violation',
-      message: `参照している要素がこの式のスコープから見えない位置（別のブロックの内側）にあります: ${scopeViolations.map((v) => v.name).join(', ')}`,
+      message: `参照している要素がこの式のスコープから見えない位置（別のブロックのPrivate区画）にあります: ${scopeViolations.map((v) => v.name).join(', ')}`,
       scopeViolations
     };
   }
@@ -126,7 +127,7 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
   // 呼び出し記法（sin, sqrt等）から自動選定される関数候補も、スコープ外（見えない位置）のものは除外する。
   const functionElements = model
     .getAllElements()
-    .filter((e): e is FunctionElement => e.kind === 'function' && isBlockPathVisibleFrom(formula.blockPath, e.blockPath));
+    .filter((e): e is FunctionElement => e.kind === 'function' && isReferenceVisible(formula.blockName, e));
   const formulaTargetScale = Fraction.of(10n ** BigInt(Math.max(0, formula.requiredPrecision)));
   const typeNames = resolveTypeNames(model.getSettings());
   const ctx: PlanContext = {

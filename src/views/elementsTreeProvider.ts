@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
-import type { Element, ElementOrUnregistered, FormulaElement, FunctionElement, UnregisteredElement } from '../model/types';
-import { blockFullPath, effectiveAssumedValue, isBlockPathVisibleFrom, MATH_FUNCTION_ALIASES } from '../model/types';
+import type { BlockVisibility, Element, ElementOrUnregistered, FormulaElement, FunctionElement, UnregisteredElement } from '../model/types';
+import { effectiveAssumedValue, isReferenceVisible, MATH_FUNCTION_ALIASES } from '../model/types';
 import type { DataType } from '../model/dataTypes';
 import { parseExpression, ParseError } from '../parser/parser';
 import type { Expr } from '../parser/ast';
@@ -34,12 +34,18 @@ interface GroupNode {
   id: string;
   label: string;
 }
-/** コンポーネント内の、無制限に入れ子にできるコードブロック（FR: ブロック機能）。 */
+/** コンポーネント直下のコードブロック（入れ子不可。中は常にPublic/Privateの2区画）。 */
 interface BlockNode {
   type: 'block';
   componentId: string;
-  /** ルート直下からこのブロック自身までの経路 */
-  path: string[];
+  name: string;
+}
+/** ブロック内のPublic区画・Private区画。要素はこのどちらかに直接追加する。 */
+interface VisibilityGroupNode {
+  type: 'visibilityGroup';
+  componentId: string;
+  blockName: string;
+  visibility: BlockVisibility;
 }
 /** 「ファイル別」並び順の時だけ、コンポーネント/ブロック直下に現れる、ブックマーク先ファイルによる小グループ。 */
 interface FileGroupNode {
@@ -101,7 +107,7 @@ interface RefNode {
   unresolvedReason?: string;
 }
 
-type Node = ElementNode | GroupNode | DetailNode | RefNode | BlockNode | FileGroupNode;
+type Node = ElementNode | GroupNode | DetailNode | RefNode | BlockNode | VisibilityGroupNode | FileGroupNode;
 
 /** ASTの中から、指定した名前で呼ばれている最初の関数呼び出しノードを探す（表示用の簡易探索）。 */
 function findFirstCallByName(node: Expr, name: string): (Expr & { type: 'call' }) | undefined {
@@ -194,46 +200,61 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
     return '';
   }
 
-  /** 未登録要素をどのブロック（あるいはコンポーネント直下）に表示するか。参照元の式のブロック経路をそのまま使う。 */
-  private unregisteredBlockPath(u: UnregisteredElement): string[] {
+  /** 未登録要素をどのブロック（あるいはコンポーネント直下）に表示するか。参照元の式の所属ブロックをそのまま使う。 */
+  private unregisteredLocation(u: UnregisteredElement): { blockName?: string; visibility?: BlockVisibility } {
     for (const name of u.referencedBy) {
       const referencing = this.model.get(name);
-      if (referencing) return referencing.blockPath ?? [];
+      if (referencing) return { blockName: referencing.blockName, visibility: referencing.visibility };
     }
-    return [];
+    return {};
   }
 
-  private locationKey(componentId: string, blockPath: string[]): string {
-    return `${componentId}::${blockPath.join('/')}`;
+  private locationKey(componentId: string, blockName: string | undefined, visibility: BlockVisibility | undefined): string {
+    return `${componentId}::${blockName ?? ''}::${visibility ?? ''}`;
   }
 
-  /** componentId+blockPath ごとに、そこへ直接属する要素（登録済み・未登録とも）をまとめた索引を作る。 */
+  /** componentId＋所属ブロック＋公開範囲 ごとに、そこへ直接属する要素（登録済み・未登録とも）をまとめた索引を作る。 */
   private buildLocationIndex(): Map<string, ElementOrUnregistered[]> {
     const index = new Map<string, ElementOrUnregistered[]>();
-    const add = (componentId: string, blockPath: string[], el: ElementOrUnregistered) => {
-      const key = this.locationKey(componentId, blockPath);
+    const add = (componentId: string, blockName: string | undefined, visibility: BlockVisibility | undefined, el: ElementOrUnregistered) => {
+      const key = this.locationKey(componentId, blockName, visibility);
       const list = index.get(key) ?? [];
       list.push(el);
       index.set(key, list);
     };
     for (const el of this.model.getAllAsList()) {
       if (el.kind === 'unregistered') {
-        add(this.unregisteredComponentId(el), this.unregisteredBlockPath(el), el);
+        const loc = this.unregisteredLocation(el);
+        add(this.unregisteredComponentId(el), loc.blockName, loc.visibility, el);
       } else {
-        add(el.componentId, el.blockPath ?? [], el);
+        add(el.componentId, el.blockName, el.visibility, el);
       }
     }
     return index;
   }
 
-  /** 指定したコンポーネント/ブロック経路の直下の子ノード（子ブロック＋直属の要素）を返す。 */
-  private getBlockChildren(componentId: string, blockPath: string[]): Node[] {
+  /** コンポーネント直下の子ノード（ブロック＋ブロックの外の要素）を返す。 */
+  private getComponentChildren(componentId: string): Node[] {
     const blockNodes: Node[] = this.model
-      .getChildBlocks(componentId, blockPath)
+      .getComponentBlocks(componentId)
       .sort((a, b) => a.name.localeCompare(b.name))
-      .map((b) => ({ type: 'block' as const, componentId, path: blockFullPath(b) }));
-    const elements = this.buildLocationIndex().get(this.locationKey(componentId, blockPath)) ?? [];
+      .map((b) => ({ type: 'block' as const, componentId, name: b.name }));
+    const elements = this.buildLocationIndex().get(this.locationKey(componentId, undefined, undefined)) ?? [];
     return [...blockNodes, ...this.buildLeafNodes(elements)];
+  }
+
+  /** ブロックの子ノード。常にPublic/Privateの2区画を返す（要素が無くても常に両方表示する）。 */
+  private getBlockChildNodes(componentId: string, blockName: string): Node[] {
+    return [
+      { type: 'visibilityGroup', componentId, blockName, visibility: 'public' },
+      { type: 'visibilityGroup', componentId, blockName, visibility: 'private' }
+    ];
+  }
+
+  /** Public/Private区画直下の要素一覧。 */
+  private getVisibilityGroupChildren(componentId: string, blockName: string, visibility: BlockVisibility): Node[] {
+    const elements = this.buildLocationIndex().get(this.locationKey(componentId, blockName, visibility)) ?? [];
+    return this.buildLeafNodes(elements);
   }
 
   /**
@@ -317,12 +338,12 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
   private resolveFunctionRef(
     formulaAst: Expr,
     refName: string,
-    formulaBlockPath: string[] | undefined
+    formulaBlockName: string | undefined
   ): { name: string; unresolvedReason?: string } {
     const direct = this.model.get(refName);
     if (direct && direct.kind === 'function') {
-      if (!isBlockPathVisibleFrom(formulaBlockPath, direct.blockPath)) {
-        return { name: refName, unresolvedReason: 'この式のスコープから見えない位置（別のブロックの中）にあります' };
+      if (!isReferenceVisible(formulaBlockName, direct)) {
+        return { name: refName, unresolvedReason: 'この式のスコープから見えない位置（別のブロックのPrivate区画）にあります' };
       }
       return { name: refName };
     }
@@ -342,7 +363,7 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
       // ブロックのスコープから見えない関数要素は候補から除外する（実際のコード生成と同じ扱い）
       const candidates = this.model
         .getAllElements()
-        .filter((e): e is FunctionElement => e.kind === 'function' && isBlockPathVisibleFrom(formulaBlockPath, e.blockPath));
+        .filter((e): e is FunctionElement => e.kind === 'function' && isReferenceVisible(formulaBlockName, e));
       const selection = selectFunction(mathKind, argRange, argScale, candidates);
       if (!selection) {
         return { name: refName, unresolvedReason: `適合する登録済み関数要素が見つかりません（${mathKind}）` };
@@ -367,12 +388,21 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
       return item;
     }
     if (node.type === 'block') {
-      const item = new vscode.TreeItem(node.path[node.path.length - 1], vscode.TreeItemCollapsibleState.Collapsed);
+      const item = new vscode.TreeItem(node.name, vscode.TreeItemCollapsibleState.Collapsed);
       item.contextValue = 'block';
       item.iconPath = new vscode.ThemeIcon('package');
-      item.description = `コードブロック${node.path.length > 1 ? ` (${node.path.slice(0, -1).join(' / ')} の中)` : ''}`;
-      item.tooltip =
-        'このブロックの中の式・値・関数は、外側の要素を参照できますが、外側からはこのブロックの中の要素を参照できません。';
+      item.description = 'コードブロック';
+      item.tooltip = 'この中の要素はPublic区画・Private区画のどちらかに追加します。';
+      return item;
+    }
+    if (node.type === 'visibilityGroup') {
+      const isPublic = node.visibility === 'public';
+      const item = new vscode.TreeItem(isPublic ? 'Public' : 'Private', vscode.TreeItemCollapsibleState.Expanded);
+      item.contextValue = 'visibilityGroup';
+      item.iconPath = new vscode.ThemeIcon(isPublic ? 'unlock' : 'lock');
+      item.tooltip = isPublic
+        ? 'この中の要素は、同じコンポーネント内のどの式からも参照できます。'
+        : 'この中の要素は、同じブロック（' + node.blockName + '）の中の式からのみ参照できます。';
       return item;
     }
     if (node.type === 'detail') {
@@ -445,10 +475,13 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
   getChildren(node?: Node): Node[] {
     if (!node) return this.getRootNodes();
     if (node.type === 'group') {
-      return this.getBlockChildren(node.id, []);
+      return this.getComponentChildren(node.id);
     }
     if (node.type === 'block') {
-      return this.getBlockChildren(node.componentId, node.path);
+      return this.getBlockChildNodes(node.componentId, node.name);
+    }
+    if (node.type === 'visibilityGroup') {
+      return this.getVisibilityGroupChildren(node.componentId, node.blockName, node.visibility);
     }
     if (node.type === 'fileGroup') {
       return node.elements.map((element) => ({ type: 'element', element }));
@@ -552,15 +585,15 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
         const result = analyzeExpr(ast, el.name, this.model);
         for (const name of result.referencedElementNames) {
           const refEl = this.model.get(name);
-          const outOfScope = refEl && !isBlockPathVisibleFrom(el.blockPath, refEl.blockPath);
+          const outOfScope = refEl && !isReferenceVisible(el.blockName, refEl);
           nodes.push({
             type: 'ref',
             refName: name,
-            unresolvedReason: outOfScope ? 'この式のスコープから見えない位置（別のブロックの中）にあります' : undefined
+            unresolvedReason: outOfScope ? 'この式のスコープから見えない位置（別のブロックのPrivate区画）にあります' : undefined
           });
         }
         for (const name of result.referencedFunctionNames) {
-          const resolved = this.resolveFunctionRef(ast, name, el.blockPath);
+          const resolved = this.resolveFunctionRef(ast, name, el.blockName);
           nodes.push({
             type: 'ref',
             refName: name,

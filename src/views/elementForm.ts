@@ -1,7 +1,6 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
-import type { Component, Element, ElementKind, MathFunctionKind } from '../model/types';
-import { blockFullPath } from '../model/types';
+import type { BlockVisibility, Component, Element, ElementKind, MathFunctionKind } from '../model/types';
 import type { DataType } from '../model/dataTypes';
 import { ALL_DATA_TYPES } from '../model/dataTypes';
 import { MATH_FUNCTION_ALIASES, MATH_FUNCTION_KINDS } from '../model/types';
@@ -14,8 +13,10 @@ export interface ElementFormOptions {
   initialKind?: ElementKind;
   element?: Element;
   defaultComponentId: string;
-  /** create時: 特定のコードブロックの中に直接追加する場合の初期ブロック経路 */
-  defaultBlockPath?: string[];
+  /** create時: 特定のコードブロックの中に直接追加する場合の初期ブロック名 */
+  defaultBlockName?: string;
+  /** create時: 特定のコードブロックの中に直接追加する場合の初期公開範囲 */
+  defaultVisibility?: BlockVisibility;
 }
 
 function nonce(): string {
@@ -45,23 +46,11 @@ function componentOptions(components: Component[], selected: string): string {
     .join('');
 }
 
-/**
- * コンポーネントごとの、コードブロック選択肢（「ブロックの外（コンポーネント直下）」＋登録済み全ブロック、
- * 入れ子の深さがわかるようインデント付きで表示）。要素追加・編集フォームの「所属ブロック」欄に使う。
- */
-function buildBlockOptionsByComponent(model: ProjectModel): Record<string, { path: string[]; label: string }[]> {
-  const result: Record<string, { path: string[]; label: string }[]> = {};
+/** コンポーネントごとの、登録済みコードブロック名一覧（入れ子不可、コンポーネント直下のみ）。 */
+function buildBlockNamesByComponent(model: ProjectModel): Record<string, string[]> {
+  const result: Record<string, string[]> = {};
   for (const component of model.getComponents()) {
-    const blocks = [...model.getComponentBlocks(component.id)].sort(
-      (a, b) => blockFullPath(a).join('/').localeCompare(blockFullPath(b).join('/'))
-    );
-    result[component.id] = [
-      { path: [], label: '（ブロックの外）' },
-      ...blocks.map((b) => {
-        const path = blockFullPath(b);
-        return { path, label: `${'　'.repeat(path.length - 1)}└ ${b.name}` };
-      })
-    ];
+    result[component.id] = [...model.getComponentBlocks(component.id)].map((b) => b.name).sort((a, b) => a.localeCompare(b));
   }
   return result;
 }
@@ -88,9 +77,10 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
   const kind = el?.kind ?? options.initialKind ?? 'value';
   const name = el?.name ?? options.initialName ?? '';
   const componentId = el?.componentId ?? options.defaultComponentId;
-  const blockPath = el?.blockPath ?? options.defaultBlockPath ?? [];
+  const blockName = el?.blockName ?? options.defaultBlockName ?? '';
+  const visibility = el?.visibility ?? options.defaultVisibility ?? 'private';
   const isEdit = options.mode === 'edit';
-  const blockOptionsByComponent = buildBlockOptionsByComponent(model);
+  const blockNamesByComponent = buildBlockNamesByComponent(model);
 
   const value = el?.kind === 'value' ? el : undefined;
   const formula = el?.kind === 'formula' ? el : undefined;
@@ -153,8 +143,14 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
   <label>コンポーネント</label>
   <select id="componentId">${componentOptions(model.getComponents(), componentId)}</select>
 
-  <label>所属ブロック（コードブロックの中に直接登録する場合に選択。内側のブロックからは外側の要素を参照できますが、外側から内側の要素は参照できません）</label>
-  <select id="blockPath"></select>
+  <label>所属ブロック（コードブロックの中に直接登録する場合に選択）</label>
+  <select id="blockName"></select>
+
+  <label>公開範囲（所属ブロックを選んだ場合のみ有効。Publicはコンポーネント内のどの式からも参照可能、Privateは同じブロックの中からのみ参照可能）</label>
+  <select id="visibility">
+    <option value="public" ${visibility === 'public' ? 'selected' : ''}>Public</option>
+    <option value="private" ${visibility === 'private' ? 'selected' : ''}>Private</option>
+  </select>
 
   <fieldset id="section-value" class="kindSection">
     <legend>値</legend>
@@ -222,30 +218,37 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
   const AUTOCOMPLETE_CANDIDATES = ${JSON.stringify(buildAutocompleteCandidates(model))};
 
   // --- 所属ブロック選択（コンポーネントごとの選択肢。コンポーネント変更時に選択肢を差し替える） ---
-  const BLOCK_OPTIONS_BY_COMPONENT = ${JSON.stringify(blockOptionsByComponent)};
-  const INITIAL_BLOCK_PATH = ${JSON.stringify(blockPath)};
+  const BLOCK_NAMES_BY_COMPONENT = ${JSON.stringify(blockNamesByComponent)};
+  const INITIAL_BLOCK_NAME = ${JSON.stringify(blockName)};
 
-  // ブロック経路はコンポーネントごとに別物なので、コンポーネントを切り替えたら「ブロックの外」に戻す。
-  // 初回描画時だけは、編集対象の要素が実際に属している所属ブロック（INITIAL_BLOCK_PATH）を選択状態にする。
-  function updateBlockPathOptions(desiredValue) {
+  function updateVisibilityEnabled() {
+    const inBlock = document.getElementById('blockName').value !== '';
+    document.getElementById('visibility').disabled = !inBlock;
+  }
+
+  // ブロックはコンポーネントごとに別物なので、コンポーネントを切り替えたら「ブロックの外」に戻す。
+  // 初回描画時だけは、編集対象の要素が実際に属している所属ブロック（INITIAL_BLOCK_NAME）を選択状態にする。
+  function updateBlockNameOptions(desiredValue) {
     const componentId = document.getElementById('componentId').value;
-    const select = document.getElementById('blockPath');
-    const options = BLOCK_OPTIONS_BY_COMPONENT[componentId] || [{ path: [], label: '（ブロックの外）' }];
+    const select = document.getElementById('blockName');
+    const names = BLOCK_NAMES_BY_COMPONENT[componentId] || [];
     select.innerHTML = '';
-    for (const o of options) {
+    const outOfBlockOpt = document.createElement('option');
+    outOfBlockOpt.value = '';
+    outOfBlockOpt.textContent = '（ブロックの外）';
+    select.appendChild(outOfBlockOpt);
+    for (const blockName of names) {
       const opt = document.createElement('option');
-      opt.value = JSON.stringify(o.path);
-      opt.textContent = o.label;
+      opt.value = blockName;
+      opt.textContent = blockName;
       select.appendChild(opt);
     }
-    if ([...select.options].some((o) => o.value === desiredValue)) {
-      select.value = desiredValue;
-    } else {
-      select.value = JSON.stringify([]);
-    }
+    select.value = [...select.options].some((o) => o.value === desiredValue) ? desiredValue : '';
+    updateVisibilityEnabled();
   }
-  document.getElementById('componentId').addEventListener('change', () => updateBlockPathOptions(JSON.stringify([])));
-  updateBlockPathOptions(JSON.stringify(INITIAL_BLOCK_PATH));
+  document.getElementById('componentId').addEventListener('change', () => updateBlockNameOptions(''));
+  document.getElementById('blockName').addEventListener('change', updateVisibilityEnabled);
+  updateBlockNameOptions(INITIAL_BLOCK_NAME);
 
   function setupAutocomplete(textareaId, listId) {
     const textarea = document.getElementById(textareaId);
@@ -378,7 +381,9 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
     const kind = kindSelect.value;
     let name = document.getElementById('name').value.trim();
     const componentId = document.getElementById('componentId').value;
-    const blockPath = JSON.parse(document.getElementById('blockPath').value || '[]');
+    const blockNameValue = document.getElementById('blockName').value;
+    const blockName = blockNameValue === '' ? undefined : blockNameValue;
+    const visibility = blockName === undefined ? undefined : document.getElementById('visibility').value;
 
     if (kind === 'formula' && name === '') {
       const exprField = document.getElementById('f-expression');
@@ -390,7 +395,7 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
       }
     }
 
-    let payload = { kind, name, componentId, blockPath };
+    let payload = { kind, name, componentId, blockName, visibility };
 
     if (kind === 'value') {
       const assumedValueRaw = document.getElementById('v-assumedValue').value.trim();
@@ -515,8 +520,8 @@ function buildElement(payload: Record<string, unknown>, name: string, existing?:
   // 編集時は、フォームに項目の無い bookmark（ブックマーク）・generationState（コード提案の生成状態）を
   // 元の要素からそのまま引き継ぐ（編集の副作用で消してしまわないようにする）。
   const bookmark = existing?.bookmark;
-  const blockPathRaw = payload.blockPath;
-  const blockPath = Array.isArray(blockPathRaw) && blockPathRaw.length > 0 ? (blockPathRaw as string[]) : undefined;
+  const blockName = typeof payload.blockName === 'string' && payload.blockName !== '' ? payload.blockName : undefined;
+  const visibility = blockName !== undefined ? (payload.visibility as BlockVisibility | undefined) : undefined;
 
   if (kind === 'value') {
     return {
@@ -524,7 +529,8 @@ function buildElement(payload: Record<string, unknown>, name: string, existing?:
       name,
       componentId,
       bookmark,
-      blockPath,
+      blockName,
+      visibility,
       unit: payload.unit as string | undefined,
       range: payload.range as { min: number; max: number },
       dataType: payload.dataType as DataType,
@@ -538,7 +544,8 @@ function buildElement(payload: Record<string, unknown>, name: string, existing?:
       name,
       componentId,
       bookmark,
-      blockPath,
+      blockName,
+      visibility,
       expression: String(payload.expression ?? ''),
       requiredPrecision: Number(payload.requiredPrecision),
       unit: payload.unit as string | undefined,
@@ -552,7 +559,8 @@ function buildElement(payload: Record<string, unknown>, name: string, existing?:
       name,
       componentId,
       bookmark,
-      blockPath,
+      blockName,
+      visibility,
       mathFunction: payload.mathFunction as MathFunctionKind,
       argType: payload.argType as DataType,
       argUnit: payload.argUnit as string | undefined,

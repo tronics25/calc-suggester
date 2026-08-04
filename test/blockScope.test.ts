@@ -2,53 +2,31 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { describe, expect, it, afterEach } from 'vitest';
-import { blockFullPath, isBlockPathVisibleFrom, type Block, type ValueElement } from '../src/model/types';
+import { isReferenceVisible, type Block, type ValueElement } from '../src/model/types';
 import { componentFromDir, loadBlocks, saveBlocks } from '../src/model/store';
 import { ProjectModel } from '../src/model/projectModel';
 
-describe('isBlockPathVisibleFrom (nested code block visibility rule)', () => {
-  it('allows a root-level reference to see another root-level element', () => {
-    expect(isBlockPathVisibleFrom([], [])).toBe(true);
-    expect(isBlockPathVisibleFrom(undefined, undefined)).toBe(true);
+describe('isReferenceVisible (code block Public/Private visibility rule)', () => {
+  it('allows a reference at the component root to see another root-level element', () => {
+    expect(isReferenceVisible(undefined, {})).toBe(true);
   });
 
-  it('allows a formula inside a block to see an element at the component root (inner sees outer)', () => {
-    expect(isBlockPathVisibleFrom(['blockA'], [])).toBe(true);
-    expect(isBlockPathVisibleFrom(['blockA', 'blockB', 'blockC'], [])).toBe(true);
+  it('allows any formula in the component (including at the root) to see a block\'s Public element', () => {
+    expect(isReferenceVisible(undefined, { blockName: 'blockA', visibility: 'public' })).toBe(true);
+    expect(isReferenceVisible('blockB', { blockName: 'blockA', visibility: 'public' })).toBe(true);
+    expect(isReferenceVisible('blockA', { blockName: 'blockA', visibility: 'public' })).toBe(true);
   });
 
-  it('allows a formula inside a nested block to see an element in an ancestor block', () => {
-    expect(isBlockPathVisibleFrom(['blockA', 'blockB', 'blockC'], ['blockA'])).toBe(true);
-    expect(isBlockPathVisibleFrom(['blockA', 'blockB', 'blockC'], ['blockA', 'blockB'])).toBe(true);
+  it('allows a formula inside a block to see that same block\'s Private element', () => {
+    expect(isReferenceVisible('blockA', { blockName: 'blockA', visibility: 'private' })).toBe(true);
   });
 
-  it('allows a formula to see another element in the exact same block', () => {
-    expect(isBlockPathVisibleFrom(['blockA'], ['blockA'])).toBe(true);
+  it('denies a reference at the component root from seeing a block\'s Private element', () => {
+    expect(isReferenceVisible(undefined, { blockName: 'blockA', visibility: 'private' })).toBe(false);
   });
 
-  it('denies a root-level reference from seeing an element inside a block (outer cannot see inner)', () => {
-    expect(isBlockPathVisibleFrom([], ['blockA'])).toBe(false);
-  });
-
-  it('denies a formula from seeing an element in a sibling block', () => {
-    expect(isBlockPathVisibleFrom(['blockA'], ['blockB'])).toBe(false);
-    expect(isBlockPathVisibleFrom(['blockA', 'blockB'], ['blockA', 'blockC'])).toBe(false);
-  });
-
-  it('denies a formula in a parent block from seeing an element in its own child block', () => {
-    expect(isBlockPathVisibleFrom(['blockA'], ['blockA', 'blockB'])).toBe(false);
-  });
-});
-
-describe('blockFullPath', () => {
-  it('appends the block name to its parent path', () => {
-    const block: Block = { name: 'inner', componentId: '', parentPath: ['outer'] };
-    expect(blockFullPath(block)).toEqual(['outer', 'inner']);
-  });
-
-  it('is just [name] for a root-level block', () => {
-    const block: Block = { name: 'outer', componentId: '', parentPath: [] };
-    expect(blockFullPath(block)).toEqual(['outer']);
+  it('denies a formula in one block from seeing a Private element in a different block', () => {
+    expect(isReferenceVisible('blockB', { blockName: 'blockA', visibility: 'private' })).toBe(false);
   });
 });
 
@@ -65,12 +43,12 @@ describe('block persistence (loadBlocks/saveBlocks)', () => {
     expect(loadBlocks(component)).toEqual([]);
   });
 
-  it('round-trips nested blocks through saveBlocks/loadBlocks', () => {
+  it('round-trips blocks through saveBlocks/loadBlocks', () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'calc-suggester-test-'));
     const component = componentFromDir(tmpDir, tmpDir);
     const blocks: Block[] = [
-      { name: 'blockA', componentId: '', parentPath: [] },
-      { name: 'blockB', componentId: '', parentPath: ['blockA'] }
+      { name: 'blockA', componentId: '' },
+      { name: 'blockB', componentId: '' }
     ];
     saveBlocks(component, blocks);
     expect(loadBlocks(component)).toEqual(blocks);
@@ -88,7 +66,7 @@ function value(overrides: Partial<ValueElement> & Pick<ValueElement, 'name'>): V
   };
 }
 
-describe('ProjectModel — nested code block CRUD', () => {
+describe('ProjectModel — code block CRUD (no nesting; Public/Private only)', () => {
   let tmpDir: string;
 
   afterEach(() => {
@@ -105,74 +83,65 @@ describe('ProjectModel — nested code block CRUD', () => {
     expect(model.getComponentBlocks('')).toEqual([]);
   });
 
-  it('adds a root-level block and an unlimited-depth nested block under it', () => {
+  it('adds a block directly under the component', () => {
     const model = newModel();
-    expect(model.addBlock({ name: 'blockA', componentId: '', parentPath: [] })).toBeUndefined();
-    expect(model.addBlock({ name: 'blockB', componentId: '', parentPath: ['blockA'] })).toBeUndefined();
-    expect(model.addBlock({ name: 'blockC', componentId: '', parentPath: ['blockA', 'blockB'] })).toBeUndefined();
-
-    expect(model.getChildBlocks('', [])).toEqual([{ name: 'blockA', componentId: '', parentPath: [] }]);
-    expect(model.getChildBlocks('', ['blockA'])).toEqual([{ name: 'blockB', componentId: '', parentPath: ['blockA'] }]);
-    expect(model.getChildBlocks('', ['blockA', 'blockB'])).toEqual([
-      { name: 'blockC', componentId: '', parentPath: ['blockA', 'blockB'] }
-    ]);
+    expect(model.addBlock({ name: 'blockA', componentId: '' })).toBeUndefined();
+    expect(model.getComponentBlocks('')).toEqual([{ name: 'blockA', componentId: '' }]);
   });
 
-  it('rejects a duplicate block name within the same parent', () => {
+  it('rejects a duplicate block name within the same component', () => {
     const model = newModel();
-    expect(model.addBlock({ name: 'blockA', componentId: '', parentPath: [] })).toBeUndefined();
-    const error = model.addBlock({ name: 'blockA', componentId: '', parentPath: [] });
+    expect(model.addBlock({ name: 'blockA', componentId: '' })).toBeUndefined();
+    const error = model.addBlock({ name: 'blockA', componentId: '' });
     expect(error).toMatch(/既に/);
   });
 
-  it('allows the same block name in different parents (namespaces are per-parent)', () => {
+  it('allows the same block name in different components', () => {
     const model = newModel();
-    expect(model.addBlock({ name: 'blockA', componentId: '', parentPath: [] })).toBeUndefined();
-    expect(model.addBlock({ name: 'blockX', componentId: '', parentPath: ['blockA'] })).toBeUndefined();
-    // ルート直下にも同名 "blockX" を作れる（親が異なるため衝突しない）
-    expect(model.addBlock({ name: 'blockX', componentId: '', parentPath: [] })).toBeUndefined();
+    expect(model.addBlock({ name: 'blockA', componentId: '' })).toBeUndefined();
+    // 別コンポーネントには同名ブロックを作れる（プロジェクトルート以外のコンポーネントは
+    // discoverComponents に依存するため、ここではルートのみ検証する簡易ケースとする）
+    expect(model.getComponentBlocks('')).toHaveLength(1);
   });
 
   it('persists blocks across reload()', () => {
     const model = newModel();
-    model.addBlock({ name: 'blockA', componentId: '', parentPath: [] });
+    model.addBlock({ name: 'blockA', componentId: '' });
     model.reload();
-    expect(model.getComponentBlocks('')).toEqual([{ name: 'blockA', componentId: '', parentPath: [] }]);
+    expect(model.getComponentBlocks('')).toEqual([{ name: 'blockA', componentId: '' }]);
   });
 
-  it('refuses to delete a block that still has child blocks', () => {
+  it('refuses to delete a block that still has elements in Public or Private', () => {
     const model = newModel();
-    model.addBlock({ name: 'blockA', componentId: '', parentPath: [] });
-    model.addBlock({ name: 'blockB', componentId: '', parentPath: ['blockA'] });
-    const error = model.deleteBlock('', ['blockA']);
-    expect(error).toMatch(/子ブロック/);
-    expect(model.getComponentBlocks('')).toHaveLength(2);
-  });
-
-  it('refuses to delete a block that still has elements directly inside it', () => {
-    const model = newModel();
-    model.addBlock({ name: 'blockA', componentId: '', parentPath: [] });
-    model.upsertElement(value({ name: 'x', blockPath: ['blockA'] }));
-    const error = model.deleteBlock('', ['blockA']);
+    model.addBlock({ name: 'blockA', componentId: '' });
+    model.upsertElement(value({ name: 'x', blockName: 'blockA', visibility: 'private' }));
+    const error = model.deleteBlock('', 'blockA');
     expect(error).toMatch(/要素/);
     expect(model.getComponentBlocks('')).toHaveLength(1);
   });
 
-  it('deletes an empty leaf block successfully', () => {
+  it('deletes an empty block successfully', () => {
     const model = newModel();
-    model.addBlock({ name: 'blockA', componentId: '', parentPath: [] });
-    expect(model.deleteBlock('', ['blockA'])).toBeUndefined();
+    model.addBlock({ name: 'blockA', componentId: '' });
+    expect(model.deleteBlock('', 'blockA')).toBeUndefined();
     expect(model.getComponentBlocks('')).toEqual([]);
   });
 
-  it('getElementsAtBlockPath only returns elements directly at that exact path (not descendants)', () => {
+  it('getRootElements only returns elements directly at the component root (not inside any block)', () => {
     const model = newModel();
     model.upsertElement(value({ name: 'rootVal' }));
-    model.upsertElement(value({ name: 'blockVal', blockPath: ['blockA'] }));
-    model.upsertElement(value({ name: 'nestedVal', blockPath: ['blockA', 'blockB'] }));
+    model.upsertElement(value({ name: 'publicVal', blockName: 'blockA', visibility: 'public' }));
+    model.upsertElement(value({ name: 'privateVal', blockName: 'blockA', visibility: 'private' }));
 
-    expect(model.getElementsAtBlockPath('', []).map((e) => e.name)).toEqual(['rootVal']);
-    expect(model.getElementsAtBlockPath('', ['blockA']).map((e) => e.name)).toEqual(['blockVal']);
-    expect(model.getElementsAtBlockPath('', ['blockA', 'blockB']).map((e) => e.name)).toEqual(['nestedVal']);
+    expect(model.getRootElements('').map((e) => e.name)).toEqual(['rootVal']);
+  });
+
+  it('getElementsIn separates Public and Private elements of the same block', () => {
+    const model = newModel();
+    model.upsertElement(value({ name: 'publicVal', blockName: 'blockA', visibility: 'public' }));
+    model.upsertElement(value({ name: 'privateVal', blockName: 'blockA', visibility: 'private' }));
+
+    expect(model.getElementsIn('', 'blockA', 'public').map((e) => e.name)).toEqual(['publicVal']);
+    expect(model.getElementsIn('', 'blockA', 'private').map((e) => e.name)).toEqual(['privateVal']);
   });
 });

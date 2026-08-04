@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import * as fs from 'node:fs';
 import { ProjectModel } from '../model/projectModel';
 import { registerComponent as registerComponentOnDisk, CONFIG_DIR_NAME, ELEMENTS_FILE_NAME } from '../model/store';
-import type { ElementKind, ElementOrUnregistered } from '../model/types';
+import type { BlockVisibility, ElementKind, ElementOrUnregistered } from '../model/types';
 import { ElementsTreeProvider, SORT_MODE_LABELS, type EditFieldTarget, type SortMode } from '../views/elementsTreeProvider';
 import { openElementForm } from '../views/elementForm';
 import { showSuggestionPanel } from '../views/suggestionPanel';
@@ -24,11 +24,19 @@ interface GroupNodeArg {
   id: string;
 }
 
-/** ツリーの「ブロック」ノード。 */
+/** ツリーの「ブロック」ノード（入れ子不可）。 */
 interface BlockNodeArg {
   type: 'block';
   componentId: string;
-  path: string[];
+  name: string;
+}
+
+/** ツリーの「Public/Private」区画ノード。 */
+interface VisibilityGroupNodeArg {
+  type: 'visibilityGroup';
+  componentId: string;
+  blockName: string;
+  visibility: BlockVisibility;
 }
 
 function asElementNode(arg: unknown): ElementNode | undefined {
@@ -41,6 +49,13 @@ function asElementNode(arg: unknown): ElementNode | undefined {
 function asBlockNode(arg: unknown): BlockNodeArg | undefined {
   if (arg && typeof arg === 'object' && (arg as BlockNodeArg).type === 'block') {
     return arg as BlockNodeArg;
+  }
+  return undefined;
+}
+
+function asVisibilityGroupNode(arg: unknown): VisibilityGroupNodeArg | undefined {
+  if (arg && typeof arg === 'object' && (arg as VisibilityGroupNodeArg).type === 'visibilityGroup') {
+    return arg as VisibilityGroupNodeArg;
   }
   return undefined;
 }
@@ -71,6 +86,22 @@ function defaultComponentId(model: ProjectModel): string {
   return model.resolveComponentForFile(editor.document.uri.fsPath).id;
 }
 
+/**
+ * 未登録要素を登録する際の追加先（コンポーネント／コードブロックのPublic・Private）を決める。
+ * 参照元の式（複数ありうる）のうち最初に見つかったものと同じコンポーネント・同じコードブロック・
+ * 同じ公開範囲に追加する（式を追加した際に生まれた未登録要素は、その式のすぐそばに置いた方が自然なため）。
+ */
+function locationForUnregistered(
+  model: ProjectModel,
+  el: Extract<ElementOrUnregistered, { kind: 'unregistered' }>
+): { componentId: string; blockName?: string; visibility?: BlockVisibility } {
+  for (const name of el.referencedBy) {
+    const referencing = model.get(name);
+    if (referencing) return { componentId: referencing.componentId, blockName: referencing.blockName, visibility: referencing.visibility };
+  }
+  return { componentId: defaultComponentId(model) };
+}
+
 export function registerCommands(
   context: vscode.ExtensionContext,
   model: ProjectModel,
@@ -96,8 +127,8 @@ export function registerCommands(
   });
 
   sub('calcSuggester.addElement', async (arg?: unknown) => {
-    const blockNode = asBlockNode(arg);
     const groupNode = asComponentGroupNode(arg);
+    const visibilityGroupNode = asVisibilityGroupNode(arg);
 
     const picked = await vscode.window.showQuickPick(
       [
@@ -116,28 +147,24 @@ export function registerCommands(
       {
         mode: 'create',
         initialKind: picked.elementKind,
-        defaultComponentId: blockNode?.componentId ?? groupNode?.id ?? defaultComponentId(model),
-        defaultBlockPath: blockNode?.path
+        defaultComponentId: visibilityGroupNode?.componentId ?? groupNode?.id ?? defaultComponentId(model),
+        defaultBlockName: visibilityGroupNode?.blockName,
+        defaultVisibility: visibilityGroupNode?.visibility
       }
     );
   });
 
   sub('calcSuggester.addBlock', async (arg?: unknown) => {
-    const blockNode = asBlockNode(arg);
     const groupNode = asComponentGroupNode(arg);
-    const componentId = blockNode?.componentId ?? groupNode?.id ?? defaultComponentId(model);
-    const parentPath = blockNode?.path ?? [];
+    const componentId = groupNode?.id ?? defaultComponentId(model);
 
     const name = await vscode.window.showInputBox({
-      prompt:
-        parentPath.length > 0
-          ? `"${parentPath.join(' / ')}" の中に作成するブロックの名前を入力してください`
-          : `コンポーネント "${componentId || '(プロジェクトルート)'}" 直下に作成するブロックの名前を入力してください`,
+      prompt: `コンポーネント "${componentId || '(プロジェクトルート)'}" 直下に作成するブロックの名前を入力してください`,
       validateInput: (v) => (isValidCIdentifier(v.trim()) ? undefined : 'C言語の識別子として有効な名前にしてください（英数字とアンダースコア、先頭は数字不可）')
     });
     if (!name) return;
 
-    const error = model.addBlock({ name: name.trim(), componentId, parentPath });
+    const error = model.addBlock({ name: name.trim(), componentId });
     if (error) {
       void vscode.window.showErrorMessage(error);
       return;
@@ -148,13 +175,9 @@ export function registerCommands(
   sub('calcSuggester.deleteBlock', async (arg?: unknown) => {
     const blockNode = asBlockNode(arg);
     if (!blockNode) return;
-    const choice = await vscode.window.showWarningMessage(
-      `コードブロック "${blockNode.path.join(' / ')}" を削除しますか？`,
-      { modal: true },
-      '削除する'
-    );
+    const choice = await vscode.window.showWarningMessage(`コードブロック "${blockNode.name}" を削除しますか？`, { modal: true }, '削除する');
     if (choice !== '削除する') return;
-    const error = model.deleteBlock(blockNode.componentId, blockNode.path);
+    const error = model.deleteBlock(blockNode.componentId, blockNode.name);
     if (error) {
       void vscode.window.showErrorMessage(error);
       return;
@@ -167,6 +190,7 @@ export function registerCommands(
     if (!node) return;
     const el = node.element;
     if (el.kind === 'unregistered') {
+      const location = locationForUnregistered(model, el);
       openElementForm(
         context,
         model,
@@ -175,7 +199,9 @@ export function registerCommands(
           mode: 'create',
           initialName: el.name,
           initialKind: el.originHint === 'function' ? 'function' : 'value',
-          defaultComponentId: defaultComponentId(model)
+          defaultComponentId: location.componentId,
+          defaultBlockName: location.blockName,
+          defaultVisibility: location.visibility
         }
       );
       return;

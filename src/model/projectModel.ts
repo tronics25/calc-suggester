@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import type {
   Block,
+  BlockVisibility,
   Component,
   Element,
   ElementOrUnregistered,
@@ -9,7 +10,6 @@ import type {
   ProjectSettings,
   UnregisteredElement
 } from './types';
-import { blockFullPath } from './types';
 import {
   discoverComponents,
   loadBlocks,
@@ -110,31 +110,26 @@ export class ProjectModel implements ElementLookup {
     return [...this.blocksByComponent.values()].flat();
   }
 
-  /** 指定した経路の直下にある子ブロック一覧（コンポーネント内、ルート直下なら parentPath: []）。 */
-  getChildBlocks(componentId: string, parentPath: string[]): Block[] {
-    return this.getComponentBlocks(componentId).filter(
-      (b) => b.parentPath.length === parentPath.length && b.parentPath.every((n, i) => n === parentPath[i])
-    );
+  /** コンポーネント直下（ブロックの外）にある要素一覧。 */
+  getRootElements(componentId: string): Element[] {
+    return this.getComponentElements(componentId).filter((e) => !e.blockName);
   }
 
-  /** 指定した経路の直下にある要素一覧（ブロック直下、あるいはコンポーネント直下なら blockPath: []）。 */
-  getElementsAtBlockPath(componentId: string, blockPath: string[]): Element[] {
-    return this.getComponentElements(componentId).filter((e) => {
-      const p = e.blockPath ?? [];
-      return p.length === blockPath.length && p.every((n, i) => n === blockPath[i]);
-    });
+  /** 指定したブロックの、指定した公開範囲（public/private）に直属する要素一覧。 */
+  getElementsIn(componentId: string, blockName: string, visibility: BlockVisibility): Element[] {
+    return this.getComponentElements(componentId).filter((e) => e.blockName === blockName && e.visibility === visibility);
   }
 
   /**
-   * 新しいコードブロックを作成する（無制限に入れ子可能）。同じ親の中で名前が重複していればエラーを返す。
-   * 成功時は undefined を返す。
+   * 新しいコードブロックをコンポーネント直下に作成する（入れ子不可）。同じコンポーネント内で
+   * 名前が重複していればエラーを返す。成功時は undefined を返す。
    */
   addBlock(block: Block): string | undefined {
-    const siblings = this.getChildBlocks(block.componentId, block.parentPath);
+    const siblings = this.getComponentBlocks(block.componentId);
     if (siblings.some((b) => b.name === block.name)) {
-      return `同じ階層に既に "${block.name}" という名前のブロックがあります`;
+      return `同じコンポーネントに既に "${block.name}" という名前のブロックがあります`;
     }
-    const list = [...this.getComponentBlocks(block.componentId), block];
+    const list = [...siblings, block];
     this.blocksByComponent.set(block.componentId, list);
     const component = this.components.find((c) => c.id === block.componentId);
     if (!component) throw new Error(`コンポーネントが見つかりません: ${block.componentId}`);
@@ -143,20 +138,15 @@ export class ProjectModel implements ElementLookup {
   }
 
   /**
-   * ブロックを削除する。子ブロックまたは直属の要素が残っている場合は削除せず、その旨のメッセージを返す。
+   * ブロックを削除する。Public/Privateいずれかに要素が残っている場合は削除せず、その旨のメッセージを返す。
    * 成功時は undefined を返す。
    */
-  deleteBlock(componentId: string, blockPath: string[]): string | undefined {
-    if (this.getChildBlocks(componentId, blockPath).length > 0) {
-      return 'このブロックには子ブロックが含まれているため削除できません。先に子ブロックを削除してください。';
+  deleteBlock(componentId: string, blockName: string): string | undefined {
+    const hasElements = this.getComponentElements(componentId).some((e) => e.blockName === blockName);
+    if (hasElements) {
+      return 'このブロックにはPublic/Privateいずれかに要素が登録されているため削除できません。先にブロック内の要素を削除するか移動してください。';
     }
-    if (this.getElementsAtBlockPath(componentId, blockPath).length > 0) {
-      return 'このブロックには要素が直接登録されているため削除できません。先にブロック内の要素を削除するか移動してください。';
-    }
-    const list = this.getComponentBlocks(componentId).filter((b) => {
-      const full = blockFullPath(b);
-      return !(full.length === blockPath.length && full.every((n, i) => n === blockPath[i]));
-    });
+    const list = this.getComponentBlocks(componentId).filter((b) => b.name !== blockName);
     this.blocksByComponent.set(componentId, list);
     const component = this.components.find((c) => c.id === componentId);
     if (component) saveBlocks(component, list);

@@ -2,7 +2,7 @@
   "name": "calc-suggester",
   "displayName": "固定小数点演算コード提案ツール",
   "description": "C言語向け固定小数点演算コード提案ツール（要求精度を満たしオーバーフローを回避した固定小数点演算コードの提案）",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "engines": {
     "vscode": "^1.85.0"
@@ -69,9 +69,8 @@
         { "command": "calcSuggester.editField", "when": "view == calcSuggester.elements && viewItem == editableDetail", "group": "inline@1" },
         { "command": "calcSuggester.addElement", "when": "view == calcSuggester.elements && viewItem == componentGroup", "group": "inline@1" },
         { "command": "calcSuggester.addBlock", "when": "view == calcSuggester.elements && viewItem == componentGroup", "group": "inline@2" },
-        { "command": "calcSuggester.addElement", "when": "view == calcSuggester.elements && viewItem == block", "group": "inline@1" },
-        { "command": "calcSuggester.addBlock", "when": "view == calcSuggester.elements && viewItem == block", "group": "inline@2" },
-        { "command": "calcSuggester.deleteBlock", "when": "view == calcSuggester.elements && viewItem == block", "group": "inline@3" }
+        { "command": "calcSuggester.deleteBlock", "when": "view == calcSuggester.elements && viewItem == block", "group": "inline@1" },
+        { "command": "calcSuggester.addElement", "when": "view == calcSuggester.elements && viewItem == visibilityGroup", "group": "inline@1" }
       ],
       "explorer/context": [
         { "command": "calcSuggester.registerComponent", "when": "explorerResourceIsFolder", "group": "7_calcSuggester" }

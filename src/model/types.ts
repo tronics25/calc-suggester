@@ -40,48 +40,42 @@ export interface Bookmark {
   resolved: boolean;
 }
 
+/** コードブロック内での要素の公開範囲。'public'はコンポーネント内のどの式からも参照可能、'private'は同じブロックの中からのみ参照可能。 */
+export type BlockVisibility = 'public' | 'private';
+
 interface ElementBase {
   name: string;
   /** 所属コンポーネントID（プロジェクトルート相対パス。ルート自体は ""）。FR-30 */
   componentId: string;
   bookmark?: Bookmark;
-  /**
-   * この要素が直接属するコードブロックの経路（ルート直下からのブロック名の列）。
-   * 未指定/空配列はコンポーネント直下（ブロックの外）を意味する。
-   * ブロックは無制限に入れ子にでき、内側のブロックから外側の要素は参照できるが、
-   * 外側から内側の要素は参照できない（{@link isBlockPathVisibleFrom}）。
-   */
-  blockPath?: string[];
+  /** この要素が直接属するコードブロックの名前。未指定はコンポーネント直下（ブロックの外）を意味する。 */
+  blockName?: string;
+  /** blockName が設定されている場合の公開範囲（public/private）。blockName未指定時は無視される。 */
+  visibility?: BlockVisibility;
 }
 
 /**
- * コンポーネント内に作成する、名前付きのコードブロック（無制限に入れ子可能）。
- * ブロック自体は値・式・関数のような「要素」ではなく、要素をまとめる純粋な入れ物。
+ * コンポーネント直下に作成する、名前付きのコードブロック（入れ子不可、1階層のみ）。
+ * ブロック自体は値・式・関数のような「要素」ではなく、要素をまとめる純粋な入れ物で、
+ * 中は常に Public / Private の2区画に分かれる。
  */
 export interface Block {
-  /** ブロック自身の名前（同じ親の中で一意） */
+  /** ブロック自身の名前（同じコンポーネント内で一意） */
   name: string;
   /** 所属コンポーネントID */
   componentId: string;
-  /** このブロックの親ブロックの経路（このブロック自身の名前は含まない）。ルート直下なら空配列 */
-  parentPath: string[];
-}
-
-/** ブロックの完全な経路（ルート直下からこのブロック自身までのブロック名の列）。 */
-export function blockFullPath(block: Block): string[] {
-  return [...block.parentPath, block.name];
 }
 
 /**
- * `targetPath` にある要素/ブロックが、`fromPath` にいる式から参照可能かどうか。
- * 内側（fromPath側がより深い）から外側（targetPathがその祖先、または同じ経路）は参照可能、
- * 逆（外側から内側）は不可 — targetPath が fromPath の祖先パス（またはfromPath自身）である場合のみ true。
+ * `target`（ある要素）が、`fromBlockName` にいる式から参照可能かどうか。
+ * - コンポーネント直下（ブロックの外）の要素は、そのコンポーネント内のどこからでも参照可能。
+ * - ブロックの Public 要素は、そのコンポーネント内のどこからでも参照可能。
+ * - ブロックの Private 要素は、同じブロックに属する式からのみ参照可能。
  */
-export function isBlockPathVisibleFrom(fromPath: string[] | undefined, targetPath: string[] | undefined): boolean {
-  const from = fromPath ?? [];
-  const target = targetPath ?? [];
-  if (target.length > from.length) return false;
-  return target.every((name, i) => from[i] === name);
+export function isReferenceVisible(fromBlockName: string | undefined, target: { blockName?: string; visibility?: BlockVisibility }): boolean {
+  if (!target.blockName) return true;
+  if (target.visibility === 'public') return true;
+  return fromBlockName === target.blockName;
 }
 
 export interface ValueElement extends ElementBase {

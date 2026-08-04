@@ -100,4 +100,18 @@ describe('validateElement (FR-02a and basic range sanity)', () => {
   it('accepts a formula element with requiredPrecision of 0', () => {
     expect(validateElement(formula({ requiredPrecision: 0 }))).toBeUndefined();
   });
+
+  it('rejects an element that has a blockName but no visibility (Public/Private must be specified)', () => {
+    const message = validateElement(value({ blockName: 'blockA', visibility: undefined }));
+    expect(message).toMatch(/公開範囲/);
+  });
+
+  it('accepts an element with a blockName and a valid visibility', () => {
+    expect(validateElement(value({ blockName: 'blockA', visibility: 'public' }))).toBeUndefined();
+    expect(validateElement(value({ blockName: 'blockA', visibility: 'private' }))).toBeUndefined();
+  });
+
+  it('accepts an element with no blockName at all (component root, visibility irrelevant)', () => {
+    expect(validateElement(value({}))).toBeUndefined();
+  });
 });

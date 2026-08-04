@@ -525,7 +525,7 @@ describe('generateCode — configurable C type names (project settings)', () => 
   });
 });
 
-describe('generateCode — nested code blocks (unlimited depth, inner-sees-outer-only visibility)', () => {
+describe('generateCode — code blocks with Public/Private visibility (no nesting)', () => {
   it('lets a formula at the component root reference a value at the root (no blocks involved)', () => {
     const model = new FakeModel([
       value({ name: 'x', scale: 1, range: { min: 0, max: 10 } }),
@@ -535,16 +535,7 @@ describe('generateCode — nested code blocks (unlimited depth, inner-sees-outer
     expect(result.status).toBe('ok');
   });
 
-  it('lets a formula inside a block reference a value at the component root (inner sees outer)', () => {
-    const model = new FakeModel([
-      value({ name: 'x', scale: 1, range: { min: 0, max: 10 } }),
-      formula({ name: 'result', expression: 'x + 1', requiredPrecision: 0, preferredDataType: 'INT32', blockPath: ['blockA'] })
-    ]);
-    const result = generateCode('result', model);
-    expect(result.status).toBe('ok');
-  });
-
-  it('lets a formula in a deeply nested block reference a value several levels up', () => {
+  it('lets a formula inside a block (Private) reference a value at the component root', () => {
     const model = new FakeModel([
       value({ name: 'x', scale: 1, range: { min: 0, max: 10 } }),
       formula({
@@ -552,16 +543,58 @@ describe('generateCode — nested code blocks (unlimited depth, inner-sees-outer
         expression: 'x + 1',
         requiredPrecision: 0,
         preferredDataType: 'INT32',
-        blockPath: ['blockA', 'blockB', 'blockC']
+        blockName: 'blockA',
+        visibility: 'private'
       })
     ]);
     const result = generateCode('result', model);
     expect(result.status).toBe('ok');
   });
 
-  it('blocks a formula at the component root from referencing a value inside a block (outer cannot see inner)', () => {
+  it('lets a formula at the component root reference a Public value inside a block', () => {
     const model = new FakeModel([
-      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockPath: ['blockA'] }),
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockName: 'blockA', visibility: 'public' }),
+      formula({ name: 'result', expression: 'x + 1', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+  });
+
+  it('lets a formula in one block reference a Public value in a different block', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockName: 'blockA', visibility: 'public' }),
+      formula({
+        name: 'result',
+        expression: 'x + 1',
+        requiredPrecision: 0,
+        preferredDataType: 'INT32',
+        blockName: 'blockB',
+        visibility: 'private'
+      })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+  });
+
+  it('lets a formula in a block reference a Private value in that same block', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockName: 'blockA', visibility: 'private' }),
+      formula({
+        name: 'result',
+        expression: 'x + 1',
+        requiredPrecision: 0,
+        preferredDataType: 'INT32',
+        blockName: 'blockA',
+        visibility: 'public'
+      })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+  });
+
+  it('blocks a formula at the component root from referencing a Private value inside a block', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockName: 'blockA', visibility: 'private' }),
       formula({ name: 'result', expression: 'x + 1', requiredPrecision: 0, preferredDataType: 'INT32' })
     ]);
     const result = generateCode('result', model);
@@ -571,15 +604,16 @@ describe('generateCode — nested code blocks (unlimited depth, inner-sees-outer
     expect(result.scopeViolations?.[0].name).toBe('x');
   });
 
-  it('blocks a formula in one block from referencing a value in a sibling block', () => {
+  it('blocks a formula in one block from referencing a Private value in a different (sibling) block', () => {
     const model = new FakeModel([
-      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockPath: ['blockA'] }),
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockName: 'blockA', visibility: 'private' }),
       formula({
         name: 'result',
         expression: 'x + 1',
         requiredPrecision: 0,
         preferredDataType: 'INT32',
-        blockPath: ['blockB']
+        blockName: 'blockB',
+        visibility: 'private'
       })
     ]);
     const result = generateCode('result', model);
@@ -588,18 +622,7 @@ describe('generateCode — nested code blocks (unlimited depth, inner-sees-outer
     expect(result.reason).toBe('scope-violation');
   });
 
-  it('blocks a formula in a parent block from referencing a value in its own child block', () => {
-    const model = new FakeModel([
-      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockPath: ['blockA', 'blockB'] }),
-      formula({ name: 'result', expression: 'x + 1', requiredPrecision: 0, preferredDataType: 'INT32', blockPath: ['blockA'] })
-    ]);
-    const result = generateCode('result', model);
-    expect(result.status).toBe('blocked');
-    if (result.status !== 'blocked') return;
-    expect(result.reason).toBe('scope-violation');
-  });
-
-  it('excludes an out-of-scope function element from automatic selection for a generic math call', () => {
+  it('excludes an out-of-scope (Private, different block) function element from automatic selection for a generic math call', () => {
     const model = new FakeModel([
       value({ name: 'x', scale: 1, range: { min: 0, max: 10 } }),
       fn({
@@ -608,14 +631,33 @@ describe('generateCode — nested code blocks (unlimited depth, inner-sees-outer
         argRange: { min: 0, max: 10 },
         argScale: 1,
         returnScale: 1,
-        blockPath: ['blockA']
+        blockName: 'blockA',
+        visibility: 'private'
       }),
       formula({ name: 'result', expression: 'sqrt(x)', requiredPrecision: 3, preferredDataType: 'INT32' })
     ]);
     const result = generateCode('result', model);
-    // ブロック内の関数は候補から除外されるため、候補なしとしてプラン段階でエラーになる
+    // ブロックのPrivate区画の関数は候補から除外されるため、候補なしとしてプラン段階でエラーになる
     expect(result.status).toBe('blocked');
     if (result.status !== 'blocked') return;
     expect(result.reason).toBe('plan-error');
+  });
+
+  it('includes a Public function element from a block in automatic selection for a generic math call', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 } }),
+      fn({
+        name: 'sqrt_shown',
+        mathFunction: 'sqrt',
+        argRange: { min: 0, max: 10 },
+        argScale: 1,
+        returnScale: 1,
+        blockName: 'blockA',
+        visibility: 'public'
+      }),
+      formula({ name: 'result', expression: 'sqrt(x)', requiredPrecision: 3, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
   });
 });

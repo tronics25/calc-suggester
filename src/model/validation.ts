@@ -82,6 +82,9 @@ export function detectCycle(graph: Map<string, string[]>): string[] | undefined 
  * ため、正の数であることも検証する。
  */
 export function validateElement(element: Element): string | undefined {
+  if (element.blockName && element.visibility !== 'public' && element.visibility !== 'private') {
+    return `コードブロック "${element.blockName}" に所属する要素には、公開範囲（Public/Private）を指定してください。`;
+  }
   if (element.kind === 'value') {
     if (element.range.min > element.range.max) {
       return `値域が不正です（最小値 ${element.range.min} が最大値 ${element.range.max} を超えています）。`;
