@@ -1,7 +1,8 @@
 import { parseExpression, ParseError } from '../parser/parser';
 import { analyzeExpr, type ElementLookup } from '../parser/analyze';
-import type { Element, FormulaElement, FunctionElement, Range, UnregisteredElement } from '../model/types';
-import { effectiveAssumedValue } from '../model/types';
+import { checkScopeViolations, type ScopeViolation } from '../parser/scopeCheck';
+import type { Element, FormulaElement, FunctionElement, ProjectSettings, Range, UnregisteredElement } from '../model/types';
+import { effectiveAssumedValue, isBlockPathVisibleFrom } from '../model/types';
 import type { DataType } from '../model/dataTypes';
 import { C_TYPE_NAMES } from '../model/dataTypes';
 import { Fraction } from './fraction';
@@ -14,6 +15,12 @@ export interface GenerateModel extends ElementLookup {
   getAllElements(): Element[];
   detectFormulaCycle(): string[] | undefined;
   getExpression(name: string): string;
+  getSettings(): ProjectSettings;
+}
+
+/** 既定の（<stdint.h>準拠の）型名にプロジェクト設定の上書きをマージした、生成コードで使う型名一式を作る。 */
+function resolveTypeNames(settings: ProjectSettings): Record<DataType, string> {
+  return { ...C_TYPE_NAMES, ...settings.typeNames };
 }
 
 export interface PreviewInput {
@@ -50,10 +57,11 @@ export interface GenerateSuccess {
 export interface GenerateBlocked {
   status: 'blocked';
   formulaName: string;
-  reason: 'not-a-formula' | 'parse-error' | 'unregistered' | 'cycle' | 'plan-error';
+  reason: 'not-a-formula' | 'parse-error' | 'unregistered' | 'cycle' | 'plan-error' | 'scope-violation';
   message: string;
   unregistered?: UnregisteredElement[];
   cycle?: string[];
+  scopeViolations?: ScopeViolation[];
 }
 
 export type GenerateResult = GenerateSuccess | GenerateBlocked;
@@ -103,8 +111,24 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
     };
   }
 
-  const functionElements = model.getAllElements().filter((e): e is FunctionElement => e.kind === 'function');
+  // コードブロックの可視性チェック（無制限に入れ子可能。内側から外側は参照可、外側から内側は参照不可）。
+  const scopeViolations = checkScopeViolations(analysis, model, formula.blockPath);
+  if (scopeViolations.length > 0) {
+    return {
+      status: 'blocked',
+      formulaName,
+      reason: 'scope-violation',
+      message: `参照している要素がこの式のスコープから見えない位置（別のブロックの内側）にあります: ${scopeViolations.map((v) => v.name).join(', ')}`,
+      scopeViolations
+    };
+  }
+
+  // 呼び出し記法（sin, sqrt等）から自動選定される関数候補も、スコープ外（見えない位置）のものは除外する。
+  const functionElements = model
+    .getAllElements()
+    .filter((e): e is FunctionElement => e.kind === 'function' && isBlockPathVisibleFrom(formula.blockPath, e.blockPath));
   const formulaTargetScale = Fraction.of(10n ** BigInt(Math.max(0, formula.requiredPrecision)));
+  const typeNames = resolveTypeNames(model.getSettings());
   const ctx: PlanContext = {
     lookup: model,
     getGenerationState: (name) => {
@@ -118,7 +142,8 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
     usedNames: new Set(model.getAllElements().map((e) => e.name)),
     nextTempIndex: 1,
     planningStack: new Set([formulaName]),
-    notYetProposedReferences: new Set()
+    notYetProposedReferences: new Set(),
+    typeNames
   };
 
   let planResult;
@@ -134,7 +159,7 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
   // ゼロ除算の可能性がある除算は、if/elseで安全に分岐する中間変数の宣言・代入文として
   // 事前に出力する（要件には無いが、C言語のゼロ除算は未定義動作となるため安全側に倒す）。
   const guardStatements = ctx.zeroDivisionGuards.map((g) => {
-    const t = C_TYPE_NAMES[g.type];
+    const t = typeNames[g.type];
     return (
       `${t} ${g.tempName};\n` +
       `if (${g.conditionOperandCode} != 0) {\n` +
@@ -144,7 +169,7 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
       `}`
     );
   });
-  const finalStatement = `${C_TYPE_NAMES[node.type]} ${formulaName} = ${node.code};`;
+  const finalStatement = `${typeNames[node.type]} ${formulaName} = ${node.code};`;
   const statement = [...guardStatements, finalStatement].join('\n');
 
   let previewValue: number | undefined;

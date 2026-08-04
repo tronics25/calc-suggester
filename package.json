@@ -2,7 +2,7 @@
   "name": "calc-suggester",
   "displayName": "固定小数点演算コード提案ツール",
   "description": "C言語向け固定小数点演算コード提案ツール（要求精度を満たしオーバーフローを回避した固定小数点演算コードの提案）",
-  "version": "0.0.1",
+  "version": "0.1.0",
   "private": true,
   "engines": {
     "vscode": "^1.85.0"
@@ -37,6 +37,8 @@
     "commands": [
       { "command": "calcSuggester.refresh", "title": "再読み込み", "category": "演算コード提案", "icon": "$(refresh)" },
       { "command": "calcSuggester.addElement", "title": "要素を追加", "category": "演算コード提案", "icon": "$(add)" },
+      { "command": "calcSuggester.addBlock", "title": "コードブロックを追加", "category": "演算コード提案", "icon": "$(new-folder)" },
+      { "command": "calcSuggester.deleteBlock", "title": "コードブロックを削除", "category": "演算コード提案", "icon": "$(trash)" },
       { "command": "calcSuggester.editElement", "title": "要素を編集", "category": "演算コード提案", "icon": "$(edit)" },
       { "command": "calcSuggester.deleteElement", "title": "要素を削除", "category": "演算コード提案", "icon": "$(trash)" },
       { "command": "calcSuggester.suggestCode", "title": "コードを提案", "category": "演算コード提案", "icon": "$(lightbulb)" },
@@ -45,16 +47,17 @@
       { "command": "calcSuggester.exportProject", "title": "登録内容をエクスポート", "category": "演算コード提案" },
       { "command": "calcSuggester.importProject", "title": "登録内容をインポート", "category": "演算コード提案" },
       { "command": "calcSuggester.changeSortOrder", "title": "並び替え / グループ表示を変更", "category": "演算コード提案", "icon": "$(list-ordered)" },
+      { "command": "calcSuggester.configureTypeNames", "title": "C言語の型名を設定 (T_INT32 等)", "category": "演算コード提案", "icon": "$(symbol-ruler)" },
       { "command": "calcSuggester.goToBookmark", "title": "ブックマーク位置を開く", "category": "演算コード提案" },
       { "command": "calcSuggester.editField", "title": "この項目を編集", "category": "演算コード提案", "icon": "$(edit)" }
     ],
     "menus": {
       "view/title": [
-        { "command": "calcSuggester.addElement", "when": "view == calcSuggester.elements", "group": "navigation@1" },
-        { "command": "calcSuggester.changeSortOrder", "when": "view == calcSuggester.elements", "group": "navigation@2" },
-        { "command": "calcSuggester.refresh", "when": "view == calcSuggester.elements", "group": "navigation@3" },
+        { "command": "calcSuggester.changeSortOrder", "when": "view == calcSuggester.elements", "group": "navigation@1" },
+        { "command": "calcSuggester.refresh", "when": "view == calcSuggester.elements", "group": "navigation@2" },
         { "command": "calcSuggester.exportProject", "when": "view == calcSuggester.elements", "group": "9_export" },
-        { "command": "calcSuggester.importProject", "when": "view == calcSuggester.elements", "group": "9_export" }
+        { "command": "calcSuggester.importProject", "when": "view == calcSuggester.elements", "group": "9_export" },
+        { "command": "calcSuggester.configureTypeNames", "when": "view == calcSuggester.elements", "group": "8_settings" }
       ],
       "view/item/context": [
         { "command": "calcSuggester.editElement", "when": "view == calcSuggester.elements && viewItem =~ /^element-/", "group": "inline@1" },
@@ -63,7 +66,12 @@
         { "command": "calcSuggester.setBookmarkAtCursor", "when": "view == calcSuggester.elements && viewItem =~ /^element-/", "group": "1_bookmark" },
         { "command": "calcSuggester.goToBookmark", "when": "view == calcSuggester.elements && viewItem =~ /^element-/", "group": "1_bookmark" },
         { "command": "calcSuggester.deleteElement", "when": "view == calcSuggester.elements && viewItem =~ /^element-/", "group": "9_delete" },
-        { "command": "calcSuggester.editField", "when": "view == calcSuggester.elements && viewItem == editableDetail", "group": "inline@1" }
+        { "command": "calcSuggester.editField", "when": "view == calcSuggester.elements && viewItem == editableDetail", "group": "inline@1" },
+        { "command": "calcSuggester.addElement", "when": "view == calcSuggester.elements && viewItem == componentGroup", "group": "inline@1" },
+        { "command": "calcSuggester.addBlock", "when": "view == calcSuggester.elements && viewItem == componentGroup", "group": "inline@2" },
+        { "command": "calcSuggester.addElement", "when": "view == calcSuggester.elements && viewItem == block", "group": "inline@1" },
+        { "command": "calcSuggester.addBlock", "when": "view == calcSuggester.elements && viewItem == block", "group": "inline@2" },
+        { "command": "calcSuggester.deleteBlock", "when": "view == calcSuggester.elements && viewItem == block", "group": "inline@3" }
       ],
       "explorer/context": [
         { "command": "calcSuggester.registerComponent", "when": "explorerResourceIsFolder", "group": "7_calcSuggester" }

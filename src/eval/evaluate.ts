@@ -104,13 +104,19 @@ export function evaluateExpr(node: Expr, lookup: EvalLookup, visiting: ReadonlyS
       const mathKind: MathFunctionKind | undefined =
         el && el.kind === 'function' ? el.mathFunction : MATH_FUNCTION_ALIASES[node.name];
       if (!mathKind) throw new EvalError(`未対応の関数です: ${node.name}`);
-      return applyMathFunction(mathKind, args[0] ?? 0);
+      const x = args[0] ?? 0;
+      if (mathKind === 'convert') {
+        // 単位変換は単一の数学的定義を持たないため、登録済みの変換係数を使う（未登録なら1＝変換なし）
+        const factor = el && el.kind === 'function' ? (el.conversionFactor ?? 1) : 1;
+        return x * factor;
+      }
+      return applyMathFunction(mathKind, x);
     }
   }
   throw new EvalError('評価できないノードです');
 }
 
-function applyMathFunction(kind: MathFunctionKind, x: number): number {
+function applyMathFunction(kind: Exclude<MathFunctionKind, 'convert'>, x: number): number {
   switch (kind) {
     case 'sin':
       return Math.sin(x);
@@ -126,5 +132,7 @@ function applyMathFunction(kind: MathFunctionKind, x: number): number {
       return Math.atan(x);
     case 'sqrt':
       return Math.sqrt(x);
+    case 'abs':
+      return Math.abs(x);
   }
 }

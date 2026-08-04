@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
 import type { Component, Element, ElementKind, MathFunctionKind } from '../model/types';
+import { blockFullPath } from '../model/types';
 import type { DataType } from '../model/dataTypes';
 import { ALL_DATA_TYPES } from '../model/dataTypes';
 import { MATH_FUNCTION_ALIASES, MATH_FUNCTION_KINDS } from '../model/types';
@@ -13,6 +14,8 @@ export interface ElementFormOptions {
   initialKind?: ElementKind;
   element?: Element;
   defaultComponentId: string;
+  /** create時: 特定のコードブロックの中に直接追加する場合の初期ブロック経路 */
+  defaultBlockPath?: string[];
 }
 
 function nonce(): string {
@@ -42,6 +45,27 @@ function componentOptions(components: Component[], selected: string): string {
     .join('');
 }
 
+/**
+ * コンポーネントごとの、コードブロック選択肢（「ブロックの外（コンポーネント直下）」＋登録済み全ブロック、
+ * 入れ子の深さがわかるようインデント付きで表示）。要素追加・編集フォームの「所属ブロック」欄に使う。
+ */
+function buildBlockOptionsByComponent(model: ProjectModel): Record<string, { path: string[]; label: string }[]> {
+  const result: Record<string, { path: string[]; label: string }[]> = {};
+  for (const component of model.getComponents()) {
+    const blocks = [...model.getComponentBlocks(component.id)].sort(
+      (a, b) => blockFullPath(a).join('/').localeCompare(blockFullPath(b).join('/'))
+    );
+    result[component.id] = [
+      { path: [], label: '（ブロックの外）' },
+      ...blocks.map((b) => {
+        const path = blockFullPath(b);
+        return { path, label: `${'　'.repeat(path.length - 1)}└ ${b.name}` };
+      })
+    ];
+  }
+  return result;
+}
+
 /** 計算式の入力補完（FR-07, AC-09）の候補一覧。登録済みの値/式/関数名に加え、数学関数の記法(sin, sqrt等)・円周率定数も含める。 */
 function buildAutocompleteCandidates(model: ProjectModel): { name: string; kind: string }[] {
   const candidates: { name: string; kind: string }[] = [];
@@ -64,7 +88,9 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
   const kind = el?.kind ?? options.initialKind ?? 'value';
   const name = el?.name ?? options.initialName ?? '';
   const componentId = el?.componentId ?? options.defaultComponentId;
+  const blockPath = el?.blockPath ?? options.defaultBlockPath ?? [];
   const isEdit = options.mode === 'edit';
+  const blockOptionsByComponent = buildBlockOptionsByComponent(model);
 
   const value = el?.kind === 'value' ? el : undefined;
   const formula = el?.kind === 'formula' ? el : undefined;
@@ -127,6 +153,9 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
   <label>コンポーネント</label>
   <select id="componentId">${componentOptions(model.getComponents(), componentId)}</select>
 
+  <label>所属ブロック（コードブロックの中に直接登録する場合に選択。内側のブロックからは外側の要素を参照できますが、外側から内側の要素は参照できません）</label>
+  <select id="blockPath"></select>
+
   <fieldset id="section-value" class="kindSection">
     <legend>値</legend>
     <label>単位（無次元の場合は空欄）</label>
@@ -176,8 +205,8 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
       <div><label>戻り値の単位（任意）</label><input type="text" id="fn-returnUnit" value="${esc(fn?.returnUnit ?? '')}" /></div>
       <div><label>戻り値の倍率</label><input type="number" id="fn-returnScale" value="${fn?.returnScale ?? 1}" step="any" /></div>
     </div>
-    <label>精度</label>
-    <input type="number" id="fn-precision" value="${fn?.precision ?? 6}" />
+    <label>変換係数（数学関数が「convert」の場合のみ使用。任意項目。real_output = real_input × 係数）</label>
+    <input type="number" id="fn-conversionFactor" value="${fn?.conversionFactor ?? ''}" step="any" placeholder="（convert以外は空欄でよい）" />
   </fieldset>
 
   <div id="error"></div>
@@ -191,6 +220,32 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
 
   // --- 入力補完（FR-07, AC-09） ---
   const AUTOCOMPLETE_CANDIDATES = ${JSON.stringify(buildAutocompleteCandidates(model))};
+
+  // --- 所属ブロック選択（コンポーネントごとの選択肢。コンポーネント変更時に選択肢を差し替える） ---
+  const BLOCK_OPTIONS_BY_COMPONENT = ${JSON.stringify(blockOptionsByComponent)};
+  const INITIAL_BLOCK_PATH = ${JSON.stringify(blockPath)};
+
+  // ブロック経路はコンポーネントごとに別物なので、コンポーネントを切り替えたら「ブロックの外」に戻す。
+  // 初回描画時だけは、編集対象の要素が実際に属している所属ブロック（INITIAL_BLOCK_PATH）を選択状態にする。
+  function updateBlockPathOptions(desiredValue) {
+    const componentId = document.getElementById('componentId').value;
+    const select = document.getElementById('blockPath');
+    const options = BLOCK_OPTIONS_BY_COMPONENT[componentId] || [{ path: [], label: '（ブロックの外）' }];
+    select.innerHTML = '';
+    for (const o of options) {
+      const opt = document.createElement('option');
+      opt.value = JSON.stringify(o.path);
+      opt.textContent = o.label;
+      select.appendChild(opt);
+    }
+    if ([...select.options].some((o) => o.value === desiredValue)) {
+      select.value = desiredValue;
+    } else {
+      select.value = JSON.stringify([]);
+    }
+  }
+  document.getElementById('componentId').addEventListener('change', () => updateBlockPathOptions(JSON.stringify([])));
+  updateBlockPathOptions(JSON.stringify(INITIAL_BLOCK_PATH));
 
   function setupAutocomplete(textareaId, listId) {
     const textarea = document.getElementById(textareaId);
@@ -297,13 +352,45 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
   kindSelect.addEventListener('change', updateSections);
   updateSections();
 
+  // 式の入力が「name = 式」の形になっており、要素名が未入力の場合は、
+  // name部分を要素名として自動的に採用する（式部分だけを実際の計算式として扱う）。
+  function extractNameFromAssignment(expression) {
+    const m = expression.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*)$/s);
+    if (!m) return undefined;
+    return { name: m[1], expression: m[2].trim() };
+  }
+
+  // 要素名欄が空のうちは、抽出結果をプレースホルダとしてその場でプレビュー表示する（保存時に確定させる）。
+  const nameField = document.getElementById('name');
+  const formulaExprTextarea = document.getElementById('f-expression');
+  function updateNamePlaceholderFromExpression() {
+    if (kindSelect.value !== 'formula' || nameField.value.trim() !== '') return;
+    const extracted = extractNameFromAssignment(formulaExprTextarea.value);
+    nameField.placeholder = extracted ? '（自動検出: ' + extracted.name + '）' : '';
+  }
+  formulaExprTextarea.addEventListener('input', updateNamePlaceholderFromExpression);
+  kindSelect.addEventListener('change', updateNamePlaceholderFromExpression);
+  updateNamePlaceholderFromExpression();
+
   document.getElementById('cancel').addEventListener('click', () => vscode.postMessage({ type: 'cancel' }));
 
   document.getElementById('save').addEventListener('click', () => {
     const kind = kindSelect.value;
-    const name = document.getElementById('name').value.trim();
+    let name = document.getElementById('name').value.trim();
     const componentId = document.getElementById('componentId').value;
-    let payload = { kind, name, componentId };
+    const blockPath = JSON.parse(document.getElementById('blockPath').value || '[]');
+
+    if (kind === 'formula' && name === '') {
+      const exprField = document.getElementById('f-expression');
+      const extracted = extractNameFromAssignment(exprField.value);
+      if (extracted) {
+        name = extracted.name;
+        document.getElementById('name').value = name;
+        exprField.value = extracted.expression;
+      }
+    }
+
+    let payload = { kind, name, componentId, blockPath };
 
     if (kind === 'value') {
       const assumedValueRaw = document.getElementById('v-assumedValue').value.trim();
@@ -322,6 +409,7 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
         preferredDataType: document.getElementById('f-dataType').value
       });
     } else if (kind === 'function') {
+      const conversionFactorRaw = document.getElementById('fn-conversionFactor').value.trim();
       payload = Object.assign(payload, {
         mathFunction: document.getElementById('fn-mathFunction').value,
         argType: document.getElementById('fn-argType').value,
@@ -331,7 +419,7 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
         returnType: document.getElementById('fn-returnType').value,
         returnUnit: document.getElementById('fn-returnUnit').value.trim() || undefined,
         returnScale: Number(document.getElementById('fn-returnScale').value),
-        precision: Number(document.getElementById('fn-precision').value)
+        conversionFactor: conversionFactorRaw === '' ? undefined : Number(conversionFactorRaw)
       });
     }
 
@@ -398,7 +486,7 @@ export function openElementForm(
     }
 
     try {
-      const element = buildElement(payload, name);
+      const element = buildElement(payload, name, options.mode === 'edit' ? options.element : undefined);
       const validationError = validateElement(element);
       if (validationError) {
         panel.webview.postMessage({ type: 'error', message: validationError });
@@ -421,15 +509,22 @@ export function openElementForm(
   }, undefined, panelContext.subscriptions);
 }
 
-function buildElement(payload: Record<string, unknown>, name: string): Element {
+function buildElement(payload: Record<string, unknown>, name: string, existing?: Element): Element {
   const componentId = String(payload.componentId ?? '');
   const kind = payload.kind as ElementKind;
+  // 編集時は、フォームに項目の無い bookmark（ブックマーク）・generationState（コード提案の生成状態）を
+  // 元の要素からそのまま引き継ぐ（編集の副作用で消してしまわないようにする）。
+  const bookmark = existing?.bookmark;
+  const blockPathRaw = payload.blockPath;
+  const blockPath = Array.isArray(blockPathRaw) && blockPathRaw.length > 0 ? (blockPathRaw as string[]) : undefined;
 
   if (kind === 'value') {
     return {
       kind: 'value',
       name,
       componentId,
+      bookmark,
+      blockPath,
       unit: payload.unit as string | undefined,
       range: payload.range as { min: number; max: number },
       dataType: payload.dataType as DataType,
@@ -442,10 +537,13 @@ function buildElement(payload: Record<string, unknown>, name: string): Element {
       kind: 'formula',
       name,
       componentId,
+      bookmark,
+      blockPath,
       expression: String(payload.expression ?? ''),
       requiredPrecision: Number(payload.requiredPrecision),
       unit: payload.unit as string | undefined,
-      preferredDataType: payload.preferredDataType as DataType
+      preferredDataType: payload.preferredDataType as DataType,
+      generationState: existing?.kind === 'formula' ? existing.generationState : undefined
     };
   }
   if (kind === 'function') {
@@ -453,6 +551,8 @@ function buildElement(payload: Record<string, unknown>, name: string): Element {
       kind: 'function',
       name,
       componentId,
+      bookmark,
+      blockPath,
       mathFunction: payload.mathFunction as MathFunctionKind,
       argType: payload.argType as DataType,
       argUnit: payload.argUnit as string | undefined,
@@ -461,7 +561,7 @@ function buildElement(payload: Record<string, unknown>, name: string): Element {
       returnType: payload.returnType as DataType,
       returnUnit: payload.returnUnit as string | undefined,
       returnScale: Number(payload.returnScale),
-      precision: Number(payload.precision)
+      conversionFactor: payload.conversionFactor === undefined ? undefined : Number(payload.conversionFactor)
     };
   }
   throw new Error(`不明な種別です: ${String(kind)}`);

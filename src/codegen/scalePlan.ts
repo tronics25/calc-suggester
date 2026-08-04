@@ -4,7 +4,6 @@ import type { ElementLookup } from '../parser/analyze';
 import type { FormulaElement, FormulaGenerationState, FunctionElement, Range } from '../model/types';
 import { MATH_FUNCTION_ALIASES } from '../model/types';
 import type { DataType } from '../model/dataTypes';
-import { C_TYPE_NAMES } from '../model/dataTypes';
 import { Fraction, lcmFraction } from './fraction';
 import { isNarrower, pickMinimalType, widerOf, type IntRange } from './typeSelect';
 import { estimateFunctionOutputRange, inferRealRange } from './rangeInfer';
@@ -56,6 +55,8 @@ export interface PlanContext {
   planningStack: ReadonlySet<string>;
   /** まだ「提案」されていない式が参照された場合に、その式名を記録する（生成は続行するが警告として使う）。 */
   notYetProposedReferences: Set<string>;
+  /** 生成コードで使うC言語の型名（既定はstdint.h名。プロジェクト設定で上書き可能。FR: 独自typedef対応） */
+  typeNames: Record<DataType, string>;
 }
 
 function nextTempName(ctx: PlanContext): string {
@@ -80,12 +81,12 @@ function wrap(node: PlanNode): string {
  * 数値リテラル/定数は値が確定しているため、キャストではなく整数サフィックス(LL/ULL等)の
  * 変更だけで表現する（冗長なキャストを避け、慣用的なC言語表現にする）。
  */
-function castTo(node: PlanNode, type: DataType): PlanNode {
+function castTo(node: PlanNode, type: DataType, ctx: PlanContext): PlanNode {
   if (node.type === type) return node;
   if (node.isLiteral && node.literalValue !== undefined) {
     return { ...node, type, code: `${node.literalValue}${literalSuffix(type)}` };
   }
-  return { scale: node.scale, realRange: node.realRange, type, code: `(${C_TYPE_NAMES[type]})${wrap(node)}`, isAtom: true };
+  return { scale: node.scale, realRange: node.realRange, type, code: `(${ctx.typeNames[type]})${wrap(node)}`, isAtom: true };
 }
 
 function scaledIntRange(realRange: Range, scale: Fraction): IntRange {
@@ -115,7 +116,7 @@ function divRange(a: Range, b: Range): Range {
  * ノードを目的のスケールへ変換する（FR-17a: 除算前の倍数乗算による調整の共通実装）。
  * 目的のスケールが既に一致する場合は演算を追加せず、値域に基づく最終的な型のみを確定する（FR-18e）。
  */
-function rescale(node: PlanNode, targetScale: Fraction): PlanNode {
+function rescale(node: PlanNode, targetScale: Fraction, ctx: PlanContext): PlanNode {
   if (node.scale.equals(targetScale)) {
     // スケール変換が不要な場合は演算を追加しない。既存の型（登録済み/既に決定済みの型）を
     // 尊重し、値域から再計算した「より狭い型」へ勝手に絞り込むような余計なキャストも行わない（FR-18d, FR-18e）。
@@ -129,7 +130,7 @@ function rescale(node: PlanNode, targetScale: Fraction): PlanNode {
     const scaleAfterMul = node.scale.mul(Fraction.of(ratio.num));
     const typeAfterMul = pickTypeOrThrow(scaledIntRange(node.realRange, scaleAfterMul));
     const workingType = widerOf(current.type, typeAfterMul);
-    const casted = castTo(current, workingType);
+    const casted = castTo(current, workingType, ctx);
     current = {
       scale: scaleAfterMul,
       realRange: node.realRange,
@@ -144,7 +145,7 @@ function rescale(node: PlanNode, targetScale: Fraction): PlanNode {
     // 絞り込みを許可する。乗算のみ（スケールを上げるだけ）の場合はここへ来ない＝絞り込まない（FR-18e）。
     const finalType = pickTypeOrThrow(scaledIntRange(node.realRange, targetScale));
     const workingType = widerOf(current.type, finalType);
-    const casted = castTo(current, workingType);
+    const casted = castTo(current, workingType, ctx);
     current = {
       scale: targetScale,
       realRange: node.realRange,
@@ -152,13 +153,13 @@ function rescale(node: PlanNode, targetScale: Fraction): PlanNode {
       code: `${wrap(casted)} / ${ratio.den}${literalSuffix(workingType)}`,
       isAtom: false
     };
-    current = castTo(current, finalType);
+    current = castTo(current, finalType, ctx);
   }
 
   return current;
 }
 
-function planUnary(op: '-' | '+' | '~', child: PlanNode): PlanNode {
+function planUnary(op: '-' | '+' | '~', child: PlanNode, ctx: PlanContext): PlanNode {
   if (op === '+') return child;
   if (op === '-') {
     const realRange: Range = { min: -child.realRange.max, max: -child.realRange.min };
@@ -166,21 +167,21 @@ function planUnary(op: '-' | '+' | '~', child: PlanNode): PlanNode {
     // オペランドより狭い型へ絞り込む理由はない（必要なら widerOf により拡大のみ行う）。FR-18e
     const type = pickTypeOrThrow(scaledIntRange(realRange, child.scale));
     const workingType = widerOf(child.type, type);
-    const casted = castTo(child, workingType);
+    const casted = castTo(child, workingType, ctx);
     return { scale: child.scale, realRange, type: workingType, code: `-${wrap(casted)}`, isAtom: false };
   }
   // '~' (ビット反転): 無次元整数を前提とした簡易対応
   const realRange: Range = { min: -child.realRange.max - 1, max: -child.realRange.min - 1 };
   const type = pickTypeOrThrow(scaledIntRange(realRange, child.scale));
   const workingType = widerOf(child.type, type);
-  const casted = castTo(child, workingType);
+  const casted = castTo(child, workingType, ctx);
   return { scale: child.scale, realRange, type: workingType, code: `~${wrap(casted)}`, isAtom: false };
 }
 
-function planAddSub(op: '+' | '-', l: PlanNode, r: PlanNode): PlanNode {
+function planAddSub(op: '+' | '-', l: PlanNode, r: PlanNode, ctx: PlanContext): PlanNode {
   const common = lcmFraction(l.scale, r.scale);
-  const lAdj = rescale(l, common);
-  const rAdj = rescale(r, common);
+  const lAdj = rescale(l, common, ctx);
+  const rAdj = rescale(r, common, ctx);
   const realRange: Range =
     op === '+'
       ? { min: l.realRange.min + r.realRange.min, max: l.realRange.max + r.realRange.max }
@@ -189,8 +190,8 @@ function planAddSub(op: '+' | '-', l: PlanNode, r: PlanNode): PlanNode {
   // 加減算はスケールを変えないため、和の値域がオペランドより狭くても「削減」ではない。
   // オペランドより狭い型への絞り込みは行わず、必要な拡大(オーバーフロー回避)のみ適用する。FR-18e
   const workingType = widerOf(widerOf(lAdj.type, rAdj.type), resultType);
-  const lCast = castTo(lAdj, workingType);
-  const rCast = castTo(rAdj, workingType);
+  const lCast = castTo(lAdj, workingType, ctx);
+  const rCast = castTo(rAdj, workingType, ctx);
   return { scale: common, realRange, type: workingType, code: `${wrap(lCast)} ${op} ${wrap(rCast)}`, isAtom: false };
 }
 
@@ -202,10 +203,10 @@ function planMul(l: PlanNode, r: PlanNode, ctx: PlanContext): PlanNode {
 
   const rawType = pickTypeOrThrow(scaledIntRange(realRange, naturalScale));
   const workingType = widerOf(widerOf(l.type, r.type), rawType);
-  const lCast = castTo(l, workingType);
-  const rCast = castTo(r, workingType);
+  const lCast = castTo(l, workingType, ctx);
+  const rCast = castTo(r, workingType, ctx);
   const raw: PlanNode = { scale: naturalScale, realRange, type: workingType, code: `${wrap(lCast)} * ${wrap(rCast)}`, isAtom: false };
-  return rescale(raw, targetScale);
+  return rescale(raw, targetScale, ctx);
 }
 
 /** 除算: 精度を失わないよう、除算前に (Sb*Sout/Sa) を乗算してから割る（FR-17a）。常に式全体の目的スケールへ正規化する。 */
@@ -215,15 +216,15 @@ function planDiv(l: PlanNode, r: PlanNode, ctx: PlanContext): PlanNode {
 
   const adjRatio = r.scale.mul(targetScale).div(l.scale);
   const preDivScale = l.scale.mul(adjRatio);
-  const lAdjusted = rescale(l, preDivScale);
+  const lAdjusted = rescale(l, preDivScale, ctx);
 
   const numeratorType = pickTypeOrThrow(scaledIntRange(l.realRange, preDivScale));
   const workingType = widerOf(widerOf(lAdjusted.type, r.type), numeratorType);
-  const lCast = castTo(lAdjusted, workingType);
-  const rCast = castTo(r, workingType);
+  const lCast = castTo(lAdjusted, workingType, ctx);
+  const rCast = castTo(r, workingType, ctx);
   // preDivScale/r.scale は構成上 targetScale に厳密に一致する
   const raw: PlanNode = { scale: targetScale, realRange, type: workingType, code: `${wrap(lCast)} / ${wrap(rCast)}`, isAtom: false };
-  const result = rescale(raw, targetScale);
+  const result = rescale(raw, targetScale, ctx);
 
   // 分母の値域に0が含まれうる場合、C言語のゼロ除算は未定義動作となるため、
   // 生成を保留するのではなく if/else で分岐した安全なコードを提案する。
@@ -242,7 +243,7 @@ function planDiv(l: PlanNode, r: PlanNode, ctx: PlanContext): PlanNode {
   return result;
 }
 
-function planBitwiseOrMod(op: '%' | '&' | '|' | '<<' | '>>', l: PlanNode, r: PlanNode): PlanNode {
+function planBitwiseOrMod(op: '%' | '&' | '|' | '<<' | '>>', l: PlanNode, r: PlanNode, ctx: PlanContext): PlanNode {
   let realRange: Range;
   switch (op) {
     case '%': {
@@ -273,8 +274,8 @@ function planBitwiseOrMod(op: '%' | '&' | '|' | '<<' | '>>', l: PlanNode, r: Pla
   const scale = l.scale;
   const resultType = pickTypeOrThrow(scaledIntRange(realRange, scale));
   const workingType = widerOf(widerOf(l.type, r.type), resultType);
-  const lCast = castTo(l, workingType);
-  const rCast = castTo(r, workingType);
+  const lCast = castTo(l, workingType, ctx);
+  const rCast = castTo(r, workingType, ctx);
   return { scale, realRange, type: workingType, code: `${wrap(lCast)} ${op} ${wrap(rCast)}`, isAtom: false };
 }
 
@@ -304,9 +305,9 @@ function planCall(expr: Expr & { type: 'call' }, ctx: PlanContext): PlanNode {
     fn = selection.element;
   }
   const requiredScale = Fraction.fromReal(fn.argScale);
-  const rescaledArg = rescale(argNode, requiredScale);
-  const castArg = castTo(rescaledArg, fn.argType);
-  const outputRealRange = estimateFunctionOutputRange(fn.mathFunction, argRealRange);
+  const rescaledArg = rescale(argNode, requiredScale, ctx);
+  const castArg = castTo(rescaledArg, fn.argType, ctx);
+  const outputRealRange = estimateFunctionOutputRange(fn.mathFunction, argRealRange, fn.conversionFactor);
 
   return {
     scale: Fraction.fromReal(fn.returnScale),
@@ -349,11 +350,12 @@ function planReferencedFormulaScale(formulaEl: FormulaElement, ctx: PlanContext)
     nextTempIndex: 1,
     planningStack: new Set([...ctx.planningStack, formulaEl.name]),
     // 孫参照（さらにその先の未提案の式）の警告も、同じ集合にまとめて伝播させる
-    notYetProposedReferences: ctx.notYetProposedReferences
+    notYetProposedReferences: ctx.notYetProposedReferences,
+    typeNames: ctx.typeNames
   };
 
   const rootNatural = planNode(ast, childCtx);
-  const rootAtTarget = rescale(rootNatural, childCtx.formulaTargetScale);
+  const rootAtTarget = rescale(rootNatural, childCtx.formulaTargetScale, childCtx);
   const minimalType = rootAtTarget.type;
   const finalType = isNarrower(formulaEl.preferredDataType, minimalType) ? minimalType : formulaEl.preferredDataType;
   return { scale: childCtx.formulaTargetScale, type: finalType };
@@ -403,20 +405,20 @@ export function planNode(expr: Expr, ctx: PlanContext): PlanNode {
       throw new PlanError(`'${expr.name}' は関数要素のため値として参照できません`);
     }
     case 'unary':
-      return planUnary(expr.op, planNode(expr.expr, ctx));
+      return planUnary(expr.op, planNode(expr.expr, ctx), ctx);
     case 'binary': {
       const l = planNode(expr.left, ctx);
       const r = planNode(expr.right, ctx);
       switch (expr.op) {
         case '+':
         case '-':
-          return planAddSub(expr.op, l, r);
+          return planAddSub(expr.op, l, r, ctx);
         case '*':
           return planMul(l, r, ctx);
         case '/':
           return planDiv(l, r, ctx);
         default:
-          return planBitwiseOrMod(expr.op, l, r);
+          return planBitwiseOrMod(expr.op, l, r, ctx);
       }
     }
     case 'call':
@@ -432,7 +434,7 @@ export interface PlanFormulaResult {
 /** 式要素のルートを計画する。目的スケールへ正規化し、希望データ型で収まらなければ拡大する（FR-17, FR-18a）。 */
 export function planFormula(formulaExpr: Expr, preferredDataType: DataType, ctx: PlanContext): PlanFormulaResult {
   const rootNatural = planNode(formulaExpr, ctx);
-  const rootAtTargetScale = rescale(rootNatural, ctx.formulaTargetScale);
+  const rootAtTargetScale = rescale(rootNatural, ctx.formulaTargetScale, ctx);
 
   const minimalType = rootAtTargetScale.type;
   let typeDiff: PlanFormulaResult['typeDiff'];
@@ -441,6 +443,6 @@ export function planFormula(formulaExpr: Expr, preferredDataType: DataType, ctx:
     finalType = minimalType;
     typeDiff = { preferred: preferredDataType, actual: minimalType };
   }
-  const finalNode = castTo(rootAtTargetScale, finalType);
+  const finalNode = castTo(rootAtTargetScale, finalType, ctx);
   return { node: finalNode, typeDiff };
 }

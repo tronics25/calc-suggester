@@ -1,9 +1,10 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { Component, Element, ProjectSettings } from './types';
+import type { Block, Component, Element, ProjectSettings } from './types';
 
 export const CONFIG_DIR_NAME = '.calc-suggest';
 export const ELEMENTS_FILE_NAME = 'elements.json';
+export const BLOCKS_FILE_NAME = 'blocks.json';
 export const SETTINGS_FILE_NAME = 'settings.json';
 
 const SKIP_DIR_NAMES = new Set(['node_modules', '.git', 'out', 'dist', '.vscode-test']);
@@ -20,7 +21,8 @@ export function componentFromDir(rootDir: string, dir: string): Component {
   return {
     id,
     configFolderAbsPath,
-    elementsFilePath: path.join(configFolderAbsPath, ELEMENTS_FILE_NAME)
+    elementsFilePath: path.join(configFolderAbsPath, ELEMENTS_FILE_NAME),
+    blocksFilePath: path.join(configFolderAbsPath, BLOCKS_FILE_NAME)
   };
 }
 
@@ -99,6 +101,23 @@ export function loadElements(component: Component): Element[] {
 export function saveElements(component: Component, elements: Element[]): void {
   fs.mkdirSync(path.dirname(component.elementsFilePath), { recursive: true });
   fs.writeFileSync(component.elementsFilePath, JSON.stringify(elements, null, 2) + '\n', 'utf8');
+}
+
+/** コンポーネント内に定義されたコードブロック（入れ子可）の一覧を読み込む。ファイルが無ければ空。 */
+export function loadBlocks(component: Component): Block[] {
+  if (!fs.existsSync(component.blocksFilePath)) return [];
+  const text = fs.readFileSync(component.blocksFilePath, 'utf8');
+  if (!text.trim()) return [];
+  const data: unknown = JSON.parse(text);
+  if (!Array.isArray(data)) {
+    throw new Error(`${component.blocksFilePath} の内容が不正です（配列である必要があります）`);
+  }
+  return data as Block[];
+}
+
+export function saveBlocks(component: Component, blocks: Block[]): void {
+  fs.mkdirSync(path.dirname(component.blocksFilePath), { recursive: true });
+  fs.writeFileSync(component.blocksFilePath, JSON.stringify(blocks, null, 2) + '\n', 'utf8');
 }
 
 export function loadProjectSettings(rootDir: string): ProjectSettings {

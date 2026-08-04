@@ -85,6 +85,40 @@ describe('parseExpression', () => {
       );
       expect(result).toBeCloseTo(5, 10);
     });
+
+    it('treats x^0.5 as sqrt(x), automatically', () => {
+      const ast = parseExpression('16^0.5');
+      expect(ast).toEqual({ type: 'call', name: 'sqrt', args: [{ type: 'num', value: 16, pos: 0 }], pos: 2 });
+      expect(evaluateExpr(ast, lookupOf({}))).toBe(4);
+    });
+
+    it('rejects other non-integer, non-0.5 exponents with a clear error', () => {
+      expect(() => parseExpression('x^1.5')).toThrow(/べき乗/);
+    });
+  });
+
+  describe('|x| absolute value notation', () => {
+    it('parses |x| as abs(x)', () => {
+      const ast = parseExpression('|-5|');
+      expect(evaluateExpr(ast, lookupOf({}))).toBe(5);
+    });
+
+    it('supports a compound expression inside the bars', () => {
+      const ast = parseExpression('|x - y|');
+      const result = evaluateExpr(
+        ast,
+        lookupOf({
+          x: { kind: 'value', name: 'x', componentId: '', range: { min: 0, max: 10 }, dataType: 'INT32', scale: 1, assumedValue: 3 },
+          y: { kind: 'value', name: 'y', componentId: '', range: { min: 0, max: 10 }, dataType: 'INT32', scale: 1, assumedValue: 10 }
+        })
+      );
+      expect(result).toBe(7); // |3 - 10| = 7
+    });
+
+    it('does not interfere with ordinary bitwise OR elsewhere in the expression', () => {
+      const ast = parseExpression('(1 | 2) + |-3|');
+      expect(evaluateExpr(ast, lookupOf({}))).toBe((1 | 2) + 3);
+    });
   });
 
   it('parses shift operators', () => {

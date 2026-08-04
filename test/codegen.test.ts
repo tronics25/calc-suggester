@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import { generateCode, type GenerateModel } from '../src/codegen/generate';
-import type { Element, FormulaElement, FunctionElement, ValueElement } from '../src/model/types';
+import type { Element, FormulaElement, FunctionElement, ProjectSettings, ValueElement } from '../src/model/types';
 import { detectCycle } from '../src/model/validation';
 import { parseExpression } from '../src/parser/parser';
 import { analyzeExpr } from '../src/parser/analyze';
 
 /** テスト用の軽量な GenerateModel 実装（ファイルシステムに依存しない） */
 class FakeModel implements GenerateModel {
-  constructor(private readonly elements: Element[]) {}
+  constructor(
+    private readonly elements: Element[],
+    private readonly settings: ProjectSettings = {}
+  ) {}
+
+  getSettings(): ProjectSettings {
+    return this.settings;
+  }
 
   get(name: string): Element | undefined {
     return this.elements.find((e) => e.name === name);
@@ -76,7 +83,6 @@ function fn(overrides: Partial<FunctionElement> & Pick<FunctionElement, 'name' |
     argRange: { min: -1000000, max: 1000000 },
     returnType: 'INT32',
     returnScale: 1,
-    precision: 6,
     ...overrides
   };
 }
@@ -312,6 +318,56 @@ describe('generateCode — function selection (FR-05, FR-16)', () => {
   });
 });
 
+describe('generateCode — abs, x^0.5, and convert (new math function kinds)', () => {
+  it('generates a call to a registered abs function for |x|', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, dataType: 'INT32', range: { min: -100, max: 100 }, assumedValue: -30 }),
+      fn({ name: 'abs_i32', mathFunction: 'abs', argScale: 1, argType: 'INT32', argRange: { min: -100, max: 100 }, returnType: 'INT32', returnScale: 1 }),
+      formula({ name: 'mag', expression: '|x|', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('mag', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toContain('abs_i32(x)');
+    expect(result.previewValue).toBeCloseTo(30, 10);
+  });
+
+  it('x^0.5 resolves through the same registered sqrt function as sqrt(x)', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, dataType: 'INT32', range: { min: 0, max: 100 }, assumedValue: 16 }),
+      fn({ name: 'sqrt_i32', mathFunction: 'sqrt', argScale: 1, argType: 'INT32', argRange: { min: 0, max: 1000 }, returnType: 'INT32', returnScale: 1 }),
+      formula({ name: 'root', expression: 'x^0.5', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('root', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toContain('sqrt_i32(x)');
+    expect(result.previewValue).toBeCloseTo(4, 10);
+  });
+
+  it('applies a registered convert function\'s conversionFactor in the preview (unit conversion, direct name call only)', () => {
+    const model = new FakeModel([
+      value({ name: 'deg', scale: 1, dataType: 'INT32', range: { min: 0, max: 360 }, assumedValue: 180 }),
+      fn({
+        name: 'deg2rad_i32',
+        mathFunction: 'convert',
+        argScale: 1,
+        argType: 'INT32',
+        argRange: { min: 0, max: 360 },
+        returnType: 'INT32',
+        returnScale: 1,
+        conversionFactor: Math.PI / 180
+      }),
+      formula({ name: 'rad', expression: 'deg2rad_i32(deg)', requiredPrecision: 6, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('rad', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toContain('deg2rad_i32(deg)');
+    expect(result.previewValue).toBeCloseTo(Math.PI, 6); // 180deg -> pi rad
+  });
+});
+
 describe('generateCode — ^ is exponentiation, not bitwise XOR (user-reported issue)', () => {
   it('expands x^2 to x*x in the generated C code', () => {
     const model = new FakeModel([
@@ -405,5 +461,161 @@ describe('generateCode — preview NaN/Infinity detection (user-reported issue)'
     const byName = Object.fromEntries(result.inputs.map((i) => [i.name, i]));
     expect(byName.x).toEqual({ name: 'x', unit: 'mm', range: { min: 0, max: 10 }, value: 3 });
     expect(byName.y).toEqual({ name: 'y', unit: undefined, range: { min: 0, max: 10 }, value: 5 });
+  });
+});
+
+describe('generateCode — configurable C type names (project settings)', () => {
+  it('uses the default stdint.h names when no override is configured', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 100, range: { min: 0, max: 100 } }),
+      value({ name: 'y', scale: 100, range: { min: 0, max: 100 } }),
+      formula({ name: 'result', expression: 'x + y', requiredPrecision: 2, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toBe('int32_t result = x + y;');
+  });
+
+  it('substitutes project-configured type names (e.g. T_INT32) into the generated statement', () => {
+    const model = new FakeModel(
+      [
+        value({ name: 'x', scale: 100, range: { min: 0, max: 100 } }),
+        value({ name: 'y', scale: 100, range: { min: 0, max: 100 } }),
+        formula({ name: 'result', expression: 'x + y', requiredPrecision: 2, preferredDataType: 'INT32' })
+      ],
+      { typeNames: { INT32: 'T_INT32' } }
+    );
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toBe('T_INT32 result = x + y;');
+  });
+
+  it('substitutes the configured type name inside zero-division guard statements too', () => {
+    const model = new FakeModel(
+      [
+        value({ name: 'x', scale: 1, range: { min: 0, max: 100 } }),
+        value({ name: 'y', scale: 1, range: { min: -10, max: 10 } }),
+        formula({ name: 'result', expression: 'x / y', requiredPrecision: 2, preferredDataType: 'INT32' })
+      ],
+      { typeNames: { INT32: 'T_INT32' } }
+    );
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.hasZeroDivisionGuard).toBe(true);
+    expect(result.statement).toContain('T_INT32 tmp1;');
+    expect(result.statement).not.toContain('int32_t');
+  });
+
+  it('only overrides the specific type configured, leaving others at their default name', () => {
+    const model = new FakeModel(
+      [
+        value({ name: 'x', scale: 100, range: { min: 0, max: 100 }, dataType: 'INT64' }),
+        value({ name: 'y', scale: 100, range: { min: 0, max: 100 }, dataType: 'INT64' }),
+        formula({ name: 'result', expression: 'x + y', requiredPrecision: 2, preferredDataType: 'INT64' })
+      ],
+      { typeNames: { INT32: 'T_INT32' } }
+    );
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toBe('int64_t result = x + y;');
+  });
+});
+
+describe('generateCode — nested code blocks (unlimited depth, inner-sees-outer-only visibility)', () => {
+  it('lets a formula at the component root reference a value at the root (no blocks involved)', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 } }),
+      formula({ name: 'result', expression: 'x + 1', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+  });
+
+  it('lets a formula inside a block reference a value at the component root (inner sees outer)', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 } }),
+      formula({ name: 'result', expression: 'x + 1', requiredPrecision: 0, preferredDataType: 'INT32', blockPath: ['blockA'] })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+  });
+
+  it('lets a formula in a deeply nested block reference a value several levels up', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 } }),
+      formula({
+        name: 'result',
+        expression: 'x + 1',
+        requiredPrecision: 0,
+        preferredDataType: 'INT32',
+        blockPath: ['blockA', 'blockB', 'blockC']
+      })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+  });
+
+  it('blocks a formula at the component root from referencing a value inside a block (outer cannot see inner)', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockPath: ['blockA'] }),
+      formula({ name: 'result', expression: 'x + 1', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('blocked');
+    if (result.status !== 'blocked') return;
+    expect(result.reason).toBe('scope-violation');
+    expect(result.scopeViolations?.[0].name).toBe('x');
+  });
+
+  it('blocks a formula in one block from referencing a value in a sibling block', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockPath: ['blockA'] }),
+      formula({
+        name: 'result',
+        expression: 'x + 1',
+        requiredPrecision: 0,
+        preferredDataType: 'INT32',
+        blockPath: ['blockB']
+      })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('blocked');
+    if (result.status !== 'blocked') return;
+    expect(result.reason).toBe('scope-violation');
+  });
+
+  it('blocks a formula in a parent block from referencing a value in its own child block', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 }, blockPath: ['blockA', 'blockB'] }),
+      formula({ name: 'result', expression: 'x + 1', requiredPrecision: 0, preferredDataType: 'INT32', blockPath: ['blockA'] })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('blocked');
+    if (result.status !== 'blocked') return;
+    expect(result.reason).toBe('scope-violation');
+  });
+
+  it('excludes an out-of-scope function element from automatic selection for a generic math call', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 10 } }),
+      fn({
+        name: 'sqrt_hidden',
+        mathFunction: 'sqrt',
+        argRange: { min: 0, max: 10 },
+        argScale: 1,
+        returnScale: 1,
+        blockPath: ['blockA']
+      }),
+      formula({ name: 'result', expression: 'sqrt(x)', requiredPrecision: 3, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    // ブロック内の関数は候補から除外されるため、候補なしとしてプラン段階でエラーになる
+    expect(result.status).toBe('blocked');
+    if (result.status !== 'blocked') return;
+    expect(result.reason).toBe('plan-error');
   });
 });

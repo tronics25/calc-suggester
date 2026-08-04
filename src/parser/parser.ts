@@ -16,11 +16,18 @@ const CONSTANT_NAMES = new Set(['PI']);
  * `x^2` のような、べき乗記法（要件定義書6.1節の例: `sqrt(x^2 + y^2)`）を、
  * 0以上の整数リテラル指数に限り乗算の繰り返しへ展開する。C言語には冪乗演算子が無いため、
  * 生成コードでは x*x のような形にする必要があり、`^` を（C言語のようにビットXORとしてではなく）
- * べき乗として解釈する。指数が非負整数リテラルでない場合はエラーとする。
+ * べき乗として解釈する。`x^0.5` は `sqrt(x)` 呼び出しへ自動的に置き換える。
+ * それ以外の非負整数・0.5以外の指数はエラーとする。
  */
 function expandPower(base: Expr, exponent: Expr, pos: number): Expr {
+  if (exponent.type === 'num' && exponent.value === 0.5) {
+    return { type: 'call', name: 'sqrt', args: [base], pos };
+  }
   if (exponent.type !== 'num' || !Number.isInteger(exponent.value) || exponent.value < 0) {
-    throw new ParseError('^ （べき乗）は0以上の整数リテラルの指数のみサポートしています（例: x^2, x^3）', pos);
+    throw new ParseError(
+      '^ （べき乗）は0以上の整数リテラル、または0.5（sqrtへ自動変換）の指数のみサポートしています（例: x^2, x^3, x^0.5）',
+      pos
+    );
   }
   const n = exponent.value;
   if (n === 0) return { type: 'num', value: 1, pos };
@@ -142,6 +149,17 @@ export class Parser {
     if (t.type === 'NUMBER') {
       this.advance();
       return { type: 'num', value: Number(t.text), pos: t.pos };
+    }
+
+    // `|x|` 絶対値記法。式の開始位置に現れる '|' はビットOR演算子ではなく絶対値の開き括弧として扱う。
+    // 中身は parseExpression() ではなく、ビットOR('|')を含まない1段階上の優先順位から
+    // パースする。そうしないと、閉じる '|' が中の式のビットOR演算子として誤って消費されてしまう
+    // （曖昧さを避けるため、絶対値の中で裸のビットORを書きたい場合は明示的に括弧で囲む: |(a | b)|）。
+    if (t.type === 'PIPE') {
+      this.advance();
+      const inner = this.parseBitAnd();
+      this.expect('PIPE');
+      return { type: 'call', name: 'abs', args: [inner], pos: t.pos };
     }
 
     if (t.type === 'LPAREN') {

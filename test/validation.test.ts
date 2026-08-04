@@ -26,7 +26,6 @@ function fn(overrides: Partial<FunctionElement>): FunctionElement {
     argRange: { min: 0, max: 1000 },
     returnType: 'INT32',
     returnScale: 1,
-    precision: 6,
     ...overrides
   };
 }

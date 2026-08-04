@@ -51,8 +51,7 @@ describe('collectLeafValueNames', () => {
         argScale: 1,
         argRange: { min: 0, max: 1000 },
         returnType: 'INT32',
-        returnScale: 1,
-        precision: 6
+        returnScale: 1
       },
       f: { kind: 'formula', name: 'f', componentId: '', expression: 'sqrt_i32(x)', requiredPrecision: 2, preferredDataType: 'INT32' }
     };

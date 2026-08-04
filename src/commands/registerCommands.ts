@@ -2,23 +2,52 @@ import * as vscode from 'vscode';
 import * as fs from 'node:fs';
 import { ProjectModel } from '../model/projectModel';
 import { registerComponent as registerComponentOnDisk, CONFIG_DIR_NAME, ELEMENTS_FILE_NAME } from '../model/store';
-import type { ElementOrUnregistered } from '../model/types';
+import type { ElementKind, ElementOrUnregistered } from '../model/types';
 import { ElementsTreeProvider, SORT_MODE_LABELS, type EditFieldTarget, type SortMode } from '../views/elementsTreeProvider';
 import { openElementForm } from '../views/elementForm';
 import { showSuggestionPanel } from '../views/suggestionPanel';
 import type { BookmarkDecorationManager } from '../providers/bookmarkDecorations';
 import { BookmarkCaptureController } from './bookmarkCapture';
 import { editField } from './editField';
-import { validateElement } from '../model/validation';
+import { isValidCIdentifier, validateElement } from '../model/validation';
+import { ALL_DATA_TYPES, C_TYPE_NAMES, type DataType } from '../model/dataTypes';
 
 interface ElementNode {
   type: 'element';
   element: ElementOrUnregistered;
 }
 
+/** ツリーの「グループ」ノード（コンポーネント行。ツリーの最上位に常に表示される）。 */
+interface GroupNodeArg {
+  type: 'group';
+  /** コンポーネントID */
+  id: string;
+}
+
+/** ツリーの「ブロック」ノード。 */
+interface BlockNodeArg {
+  type: 'block';
+  componentId: string;
+  path: string[];
+}
+
 function asElementNode(arg: unknown): ElementNode | undefined {
   if (arg && typeof arg === 'object' && (arg as ElementNode).type === 'element') {
     return arg as ElementNode;
+  }
+  return undefined;
+}
+
+function asBlockNode(arg: unknown): BlockNodeArg | undefined {
+  if (arg && typeof arg === 'object' && (arg as BlockNodeArg).type === 'block') {
+    return arg as BlockNodeArg;
+  }
+  return undefined;
+}
+
+function asComponentGroupNode(arg: unknown): GroupNodeArg | undefined {
+  if (arg && typeof arg === 'object' && (arg as GroupNodeArg).type === 'group') {
+    return arg as GroupNodeArg;
   }
   return undefined;
 }
@@ -66,13 +95,71 @@ export function registerCommands(
     void editField(model, treeProvider, target);
   });
 
-  sub('calcSuggester.addElement', () => {
+  sub('calcSuggester.addElement', async (arg?: unknown) => {
+    const blockNode = asBlockNode(arg);
+    const groupNode = asComponentGroupNode(arg);
+
+    const picked = await vscode.window.showQuickPick(
+      [
+        { label: '$(symbol-numeric) 値', description: '値域・データ型・スケールを持つ入力値', elementKind: 'value' as ElementKind },
+        { label: '$(symbol-function) 式', description: '他の値・式・関数を組み合わせた計算式', elementKind: 'formula' as ElementKind },
+        { label: '$(symbol-method) 関数', description: 'sin/sqrt等の算術関数、または単位変換', elementKind: 'function' as ElementKind }
+      ],
+      { placeHolder: '追加する要素の種別を選択してください' }
+    );
+    if (!picked) return;
+
     openElementForm(
       context,
       model,
       () => treeProvider.refresh(),
-      { mode: 'create', defaultComponentId: defaultComponentId(model) }
+      {
+        mode: 'create',
+        initialKind: picked.elementKind,
+        defaultComponentId: blockNode?.componentId ?? groupNode?.id ?? defaultComponentId(model),
+        defaultBlockPath: blockNode?.path
+      }
     );
+  });
+
+  sub('calcSuggester.addBlock', async (arg?: unknown) => {
+    const blockNode = asBlockNode(arg);
+    const groupNode = asComponentGroupNode(arg);
+    const componentId = blockNode?.componentId ?? groupNode?.id ?? defaultComponentId(model);
+    const parentPath = blockNode?.path ?? [];
+
+    const name = await vscode.window.showInputBox({
+      prompt:
+        parentPath.length > 0
+          ? `"${parentPath.join(' / ')}" の中に作成するブロックの名前を入力してください`
+          : `コンポーネント "${componentId || '(プロジェクトルート)'}" 直下に作成するブロックの名前を入力してください`,
+      validateInput: (v) => (isValidCIdentifier(v.trim()) ? undefined : 'C言語の識別子として有効な名前にしてください（英数字とアンダースコア、先頭は数字不可）')
+    });
+    if (!name) return;
+
+    const error = model.addBlock({ name: name.trim(), componentId, parentPath });
+    if (error) {
+      void vscode.window.showErrorMessage(error);
+      return;
+    }
+    treeProvider.refresh();
+  });
+
+  sub('calcSuggester.deleteBlock', async (arg?: unknown) => {
+    const blockNode = asBlockNode(arg);
+    if (!blockNode) return;
+    const choice = await vscode.window.showWarningMessage(
+      `コードブロック "${blockNode.path.join(' / ')}" を削除しますか？`,
+      { modal: true },
+      '削除する'
+    );
+    if (choice !== '削除する') return;
+    const error = model.deleteBlock(blockNode.componentId, blockNode.path);
+    if (error) {
+      void vscode.window.showErrorMessage(error);
+      return;
+    }
+    treeProvider.refresh();
   });
 
   sub('calcSuggester.editElement', (arg?: unknown) => {
@@ -172,6 +259,42 @@ export function registerCommands(
       { placeHolder: '要素一覧の並び替え・グループ表示' }
     );
     if (picked) treeProvider.setSortMode(picked.mode);
+  });
+
+  sub('calcSuggester.configureTypeNames', async () => {
+    const settings = model.getSettings();
+    const overrides = { ...settings.typeNames };
+
+    for (;;) {
+      const picked = await vscode.window.showQuickPick(
+        ALL_DATA_TYPES.map((t) => ({
+          label: t,
+          description: overrides[t] ?? C_TYPE_NAMES[t],
+          detail: overrides[t] ? `既定値 ${C_TYPE_NAMES[t]} を上書き中（入力を空にすると既定に戻ります）` : '既定の <stdint.h> 名を使用中',
+          dataType: t as DataType
+        })),
+        { placeHolder: '生成コードで使うC言語の型名を設定します。変更する型を選んでください（Escで終了）' }
+      );
+      if (!picked) break;
+
+      const input = await vscode.window.showInputBox({
+        prompt: `${picked.dataType} に対応するC言語の型名を入力してください（空欄で既定の ${C_TYPE_NAMES[picked.dataType]} に戻します）`,
+        value: overrides[picked.dataType] ?? '',
+        placeHolder: C_TYPE_NAMES[picked.dataType]
+      });
+      if (input === undefined) continue; // キャンセル: 一覧選択に戻る
+
+      const trimmed = input.trim();
+      if (trimmed === '') {
+        delete overrides[picked.dataType];
+      } else if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) {
+        void vscode.window.showErrorMessage(`不正な型名です（C言語の識別子として使える文字のみ指定してください）: ${trimmed}`);
+        continue;
+      } else {
+        overrides[picked.dataType] = trimmed;
+      }
+      model.setSettings({ ...settings, typeNames: overrides });
+    }
   });
 
   sub('calcSuggester.exportProject', async () => {

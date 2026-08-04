@@ -12,7 +12,7 @@ function describeElement(el: Element): string {
   if (el.kind === 'formula') {
     return `**${el.name}**（式）\n\n計算式: \`${el.expression}\`\n\n要求精度: 小数第${el.requiredPrecision}位 ／ 希望データ型: ${el.preferredDataType}`;
   }
-  return `**${el.name}**（関数: ${el.mathFunction}）\n\n引数: ${el.argType} ／ 戻り値: ${el.returnType} ／ 精度: ${el.precision}`;
+  return `**${el.name}**（関数: ${el.mathFunction}）\n\n引数: ${el.argType} ／ 戻り値: ${el.returnType}`;
 }
 
 /**

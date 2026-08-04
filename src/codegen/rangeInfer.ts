@@ -8,7 +8,7 @@ export class RangeInferError extends Error {}
 
 const SAMPLE_COUNT = 33;
 
-function mathFn(kind: MathFunctionKind): (x: number) => number {
+function mathFn(kind: Exclude<MathFunctionKind, 'convert'>): (x: number) => number {
   switch (kind) {
     case 'sin':
       return Math.sin;
@@ -24,14 +24,24 @@ function mathFn(kind: MathFunctionKind): (x: number) => number {
       return Math.atan;
     case 'sqrt':
       return Math.sqrt;
+    case 'abs':
+      return Math.abs;
   }
 }
 
 /**
- * 数学関数の出力値域を、定義域を等間隔サンプリングして推定する（簡易な値域見積もり。8章の前提どおり厳密な数値解析は対象外）。
- * sin/cos/tan等の非単調な関数にも一様に適用できる汎用的な近似手法として採用する。
+ * 数学関数の出力値域を推定する（簡易な値域見積もり。8章の前提どおり厳密な数値解析は対象外）。
+ * sin/cos/tan等の非単調な関数には、定義域を等間隔サンプリングする汎用的な近似手法を使う。
+ * 'convert'（単位変換）は単一の数学的定義を持たないため、登録済みの変換係数を使った
+ * 単純な線形変換として扱う（conversionFactor省略時は1＝変換なしとして扱う）。
  */
-export function estimateFunctionOutputRange(kind: MathFunctionKind, domain: Range): Range {
+export function estimateFunctionOutputRange(kind: MathFunctionKind, domain: Range, conversionFactor?: number): Range {
+  if (kind === 'convert') {
+    const factor = conversionFactor ?? 1;
+    const a = domain.min * factor;
+    const b = domain.max * factor;
+    return { min: Math.min(a, b), max: Math.max(a, b) };
+  }
   const fn = mathFn(kind);
   let min = Infinity;
   let max = -Infinity;
@@ -142,7 +152,8 @@ export function inferRealRange(
       const el = lookup.get(expr.name);
       const kind: MathFunctionKind | undefined = el && el.kind === 'function' ? el.mathFunction : MATH_FUNCTION_ALIASES[expr.name];
       if (!kind) throw new RangeInferError(`未対応の関数です: ${expr.name}`);
-      return estimateFunctionOutputRange(kind, argRange);
+      const conversionFactor = el && el.kind === 'function' ? el.conversionFactor : undefined;
+      return estimateFunctionOutputRange(kind, argRange, conversionFactor);
     }
   }
   throw new RangeInferError('値域を推定できないノードです');

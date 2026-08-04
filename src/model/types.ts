@@ -1,8 +1,13 @@
 import type { DataType } from './dataTypes';
 
-export type MathFunctionKind = 'sin' | 'cos' | 'tan' | 'asin' | 'acos' | 'atan' | 'sqrt';
+/**
+ * 'convert' は単位変換専用の種別（例: degree→radian）。sin等と異なり単一の数学的定義を
+ * 持たない（登録するたびに変換内容が異なる）ため、一般名の記法（MATH_FUNCTION_ALIASES）は
+ * 持たず、常に登録済みの要素名を直接呼び出す形でのみ使用する。
+ */
+export type MathFunctionKind = 'sin' | 'cos' | 'tan' | 'asin' | 'acos' | 'atan' | 'sqrt' | 'abs' | 'convert';
 
-export const MATH_FUNCTION_KINDS: MathFunctionKind[] = ['sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sqrt'];
+export const MATH_FUNCTION_KINDS: MathFunctionKind[] = ['sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'sqrt', 'abs', 'convert'];
 
 /** 数式中の呼び出し記法（sin, sqrt, atan 等）を数学関数種別へ正規化するためのエイリアス表。 */
 export const MATH_FUNCTION_ALIASES: Record<string, MathFunctionKind> = {
@@ -15,7 +20,8 @@ export const MATH_FUNCTION_ALIASES: Record<string, MathFunctionKind> = {
   arccos: 'acos',
   atan: 'atan',
   arctan: 'atan',
-  sqrt: 'sqrt'
+  sqrt: 'sqrt',
+  abs: 'abs'
 };
 
 export interface Range {
@@ -39,6 +45,43 @@ interface ElementBase {
   /** 所属コンポーネントID（プロジェクトルート相対パス。ルート自体は ""）。FR-30 */
   componentId: string;
   bookmark?: Bookmark;
+  /**
+   * この要素が直接属するコードブロックの経路（ルート直下からのブロック名の列）。
+   * 未指定/空配列はコンポーネント直下（ブロックの外）を意味する。
+   * ブロックは無制限に入れ子にでき、内側のブロックから外側の要素は参照できるが、
+   * 外側から内側の要素は参照できない（{@link isBlockPathVisibleFrom}）。
+   */
+  blockPath?: string[];
+}
+
+/**
+ * コンポーネント内に作成する、名前付きのコードブロック（無制限に入れ子可能）。
+ * ブロック自体は値・式・関数のような「要素」ではなく、要素をまとめる純粋な入れ物。
+ */
+export interface Block {
+  /** ブロック自身の名前（同じ親の中で一意） */
+  name: string;
+  /** 所属コンポーネントID */
+  componentId: string;
+  /** このブロックの親ブロックの経路（このブロック自身の名前は含まない）。ルート直下なら空配列 */
+  parentPath: string[];
+}
+
+/** ブロックの完全な経路（ルート直下からこのブロック自身までのブロック名の列）。 */
+export function blockFullPath(block: Block): string[] {
+  return [...block.parentPath, block.name];
+}
+
+/**
+ * `targetPath` にある要素/ブロックが、`fromPath` にいる式から参照可能かどうか。
+ * 内側（fromPath側がより深い）から外側（targetPathがその祖先、または同じ経路）は参照可能、
+ * 逆（外側から内側）は不可 — targetPath が fromPath の祖先パス（またはfromPath自身）である場合のみ true。
+ */
+export function isBlockPathVisibleFrom(fromPath: string[] | undefined, targetPath: string[] | undefined): boolean {
+  const from = fromPath ?? [];
+  const target = targetPath ?? [];
+  if (target.length > from.length) return false;
+  return target.every((name, i) => from[i] === name);
 }
 
 export interface ValueElement extends ElementBase {
@@ -92,8 +135,12 @@ export interface FunctionElement extends ElementBase {
   returnType: DataType;
   returnUnit?: string;
   returnScale: number;
-  /** 精度（有効桁数の目安）。FR-04 */
-  precision: number;
+  /**
+   * mathFunction が 'convert' の場合の変換係数（実数値ベース）。
+   * プレビュー評価では real_output = real_input * conversionFactor として扱う
+   * （例: degree→radianなら Math.PI / 180）。convert以外では未使用。
+   */
+  conversionFactor?: number;
 }
 
 export type Element = ValueElement | FormulaElement | FunctionElement;
@@ -115,10 +162,16 @@ export interface Component {
   id: string;
   configFolderAbsPath: string;
   elementsFilePath: string;
+  blocksFilePath: string;
 }
 
 export interface ProjectSettings {
   defaultTolerance?: number;
+  /**
+   * 生成コードで使用するC言語の型名を上書きする（例: T_INT32, T_UINT32等の独自typedefを使う場合）。
+   * 未指定の型は既定の <stdint.h> 名（int32_t等）を使う。
+   */
+  typeNames?: Partial<Record<DataType, string>>;
 }
 
 export function isValueElement(e: ElementOrUnregistered): e is ValueElement {

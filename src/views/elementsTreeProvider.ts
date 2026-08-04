@@ -1,17 +1,24 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
-import type { Element, ElementOrUnregistered, FormulaElement, UnregisteredElement } from '../model/types';
-import { effectiveAssumedValue } from '../model/types';
+import type { Element, ElementOrUnregistered, FormulaElement, FunctionElement, UnregisteredElement } from '../model/types';
+import { blockFullPath, effectiveAssumedValue, isBlockPathVisibleFrom, MATH_FUNCTION_ALIASES } from '../model/types';
 import type { DataType } from '../model/dataTypes';
 import { parseExpression, ParseError } from '../parser/parser';
+import type { Expr } from '../parser/ast';
 import { analyzeExpr } from '../parser/analyze';
 import { generateCode } from '../codegen/generate';
+import { inferRealRange } from '../codegen/rangeInfer';
+import { selectFunction } from '../codegen/functionSelect';
+import { Fraction } from '../codegen/fraction';
 
-export type SortMode = 'name' | 'component' | 'bookmark' | 'file';
+/**
+ * 要素一覧の並び順。コンポーネント／コードブロックの階層構造は並び順に関わらず常に表示され、
+ * ここで選ぶのは各階層（コンポーネント直下・各ブロック直下）の中で要素をどう並べる/グループ化するかだけ。
+ */
+export type SortMode = 'name' | 'bookmark' | 'file';
 
 export const SORT_MODE_LABELS: Record<SortMode, string> = {
   name: '要素名順',
-  component: 'コンポーネント別',
   bookmark: 'ブックマーク位置順',
   file: 'ファイル別'
 };
@@ -20,10 +27,25 @@ interface ElementNode {
   type: 'element';
   element: ElementOrUnregistered;
 }
+/** コンポーネント（常にツリーの最上位に表示される）。 */
 interface GroupNode {
   type: 'group';
+  /** コンポーネントID */
   id: string;
   label: string;
+}
+/** コンポーネント内の、無制限に入れ子にできるコードブロック（FR: ブロック機能）。 */
+interface BlockNode {
+  type: 'block';
+  componentId: string;
+  /** ルート直下からこのブロック自身までの経路 */
+  path: string[];
+}
+/** 「ファイル別」並び順の時だけ、コンポーネント/ブロック直下に現れる、ブックマーク先ファイルによる小グループ。 */
+interface FileGroupNode {
+  type: 'fileGroup';
+  /** 空文字列は「未割り当て（ブックマーク無し）」を示す */
+  file: string;
   elements: ElementOrUnregistered[];
 }
 /** クリックでその項目だけを直接編集できる詳細行の対象フィールド。 */
@@ -46,7 +68,7 @@ export type EditableField =
   | 'returnType'
   | 'returnUnit'
   | 'returnScale'
-  | 'precision';
+  | 'conversionFactor';
 
 export interface EditFieldTarget {
   ownerName: string;
@@ -68,18 +90,46 @@ interface DetailNode {
 }
 interface RefNode {
   type: 'ref';
+  /** 式の計算式中で実際に使われている名前（sin等の一般名の場合もある） */
   refName: string;
+  /**
+   * refNameが一般名（sin等）で、それに適合する登録済み関数要素が具体的に選定できた場合、
+   * その要素の実際の名前（例: sin_i32）。未設定ならrefNameをそのまま要素名として扱う。
+   */
+  resolvedName?: string;
+  /** 適合する関数要素が1つも見つからなかった場合の理由（表示上の警告用） */
+  unresolvedReason?: string;
 }
 
-type Node = ElementNode | GroupNode | DetailNode | RefNode;
+type Node = ElementNode | GroupNode | DetailNode | RefNode | BlockNode | FileGroupNode;
+
+/** ASTの中から、指定した名前で呼ばれている最初の関数呼び出しノードを探す（表示用の簡易探索）。 */
+function findFirstCallByName(node: Expr, name: string): (Expr & { type: 'call' }) | undefined {
+  switch (node.type) {
+    case 'num':
+    case 'const':
+    case 'ident':
+      return undefined;
+    case 'unary':
+      return findFirstCallByName(node.expr, name);
+    case 'binary':
+      return findFirstCallByName(node.left, name) ?? findFirstCallByName(node.right, name);
+    case 'call': {
+      if (node.name === name) return node;
+      for (const arg of node.args) {
+        const found = findFirstCallByName(arg, name);
+        if (found) return found;
+      }
+      return undefined;
+    }
+  }
+}
 
 /** 希望データ型のオーバーフロー事前チェックの結果。「問題なし」と「判定できない」を区別する。 */
 type FormulaTypeCheck =
   | { status: 'ok' }
   | { status: 'diff'; preferred: DataType; actual: DataType }
   | { status: 'unchecked'; reason: string };
-
-const UNASSIGNED_GROUP_ID = '__unassigned__';
 
 function statusOf(el: ElementOrUnregistered): string {
   if (el.kind === 'unregistered') return '未登録';
@@ -113,7 +163,7 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
   private readonly onDidChangeTreeDataEmitter = new vscode.EventEmitter<Node | undefined | void>();
   readonly onDidChangeTreeData = this.onDidChangeTreeDataEmitter.event;
 
-  private sortMode: SortMode = 'component';
+  private sortMode: SortMode = 'name';
 
   constructor(private readonly model: ProjectModel) {}
 
@@ -144,6 +194,101 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
     return '';
   }
 
+  /** 未登録要素をどのブロック（あるいはコンポーネント直下）に表示するか。参照元の式のブロック経路をそのまま使う。 */
+  private unregisteredBlockPath(u: UnregisteredElement): string[] {
+    for (const name of u.referencedBy) {
+      const referencing = this.model.get(name);
+      if (referencing) return referencing.blockPath ?? [];
+    }
+    return [];
+  }
+
+  private locationKey(componentId: string, blockPath: string[]): string {
+    return `${componentId}::${blockPath.join('/')}`;
+  }
+
+  /** componentId+blockPath ごとに、そこへ直接属する要素（登録済み・未登録とも）をまとめた索引を作る。 */
+  private buildLocationIndex(): Map<string, ElementOrUnregistered[]> {
+    const index = new Map<string, ElementOrUnregistered[]>();
+    const add = (componentId: string, blockPath: string[], el: ElementOrUnregistered) => {
+      const key = this.locationKey(componentId, blockPath);
+      const list = index.get(key) ?? [];
+      list.push(el);
+      index.set(key, list);
+    };
+    for (const el of this.model.getAllAsList()) {
+      if (el.kind === 'unregistered') {
+        add(this.unregisteredComponentId(el), this.unregisteredBlockPath(el), el);
+      } else {
+        add(el.componentId, el.blockPath ?? [], el);
+      }
+    }
+    return index;
+  }
+
+  /** 指定したコンポーネント/ブロック経路の直下の子ノード（子ブロック＋直属の要素）を返す。 */
+  private getBlockChildren(componentId: string, blockPath: string[]): Node[] {
+    const blockNodes: Node[] = this.model
+      .getChildBlocks(componentId, blockPath)
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((b) => ({ type: 'block' as const, componentId, path: blockFullPath(b) }));
+    const elements = this.buildLocationIndex().get(this.locationKey(componentId, blockPath)) ?? [];
+    return [...blockNodes, ...this.buildLeafNodes(elements)];
+  }
+
+  /**
+   * ある階層（コンポーネント直下、あるいは特定のブロック直下）にある要素そのものを、
+   * 現在の並び順設定に従って並べる/グループ化する（並び順はこの階層内でのみ効く。
+   * コンポーネント／コードブロックという外側の階層構造自体は並び順に関わらず常に表示される）。
+   */
+  private buildLeafNodes(elements: ElementOrUnregistered[]): Node[] {
+    if (this.sortMode === 'bookmark') {
+      const bookmarked = elements.filter((e): e is Element => e.kind !== 'unregistered' && !!e.bookmark);
+      const unbookmarked = elements.filter((e) => e.kind === 'unregistered' || !(e as Element).bookmark);
+      bookmarked.sort((a, b) => {
+        const ba = (a as Element).bookmark!;
+        const bb = (b as Element).bookmark!;
+        if (ba.file !== bb.file) return ba.file.localeCompare(bb.file);
+        return ba.line - bb.line;
+      });
+      unbookmarked.sort((a, b) => a.name.localeCompare(b.name));
+      return [...bookmarked, ...unbookmarked].map((element) => ({ type: 'element' as const, element }));
+    }
+
+    if (this.sortMode === 'file') {
+      const byFile = new Map<string, Element[]>();
+      const unassigned: ElementOrUnregistered[] = [];
+      for (const el of elements) {
+        if (el.kind !== 'unregistered' && el.bookmark) {
+          const list = byFile.get(el.bookmark.file) ?? [];
+          list.push(el);
+          byFile.set(el.bookmark.file, list);
+        } else {
+          unassigned.push(el);
+        }
+      }
+      // ブックマーク付きの要素が1つも無い階層では、わざわざファイル別の空フォルダ構造を
+      // 作らず、通常の名前順のフラットな一覧にフォールバックする。
+      if (byFile.size === 0) {
+        return [...elements].sort((a, b) => a.name.localeCompare(b.name)).map((element) => ({ type: 'element' as const, element }));
+      }
+      const groups: Node[] = [...byFile.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([file, els]) => ({
+          type: 'fileGroup' as const,
+          file,
+          elements: els.sort((a, b) => (a.bookmark?.line ?? 0) - (b.bookmark?.line ?? 0))
+        }));
+      if (unassigned.length > 0) {
+        groups.push({ type: 'fileGroup', file: '', elements: unassigned.sort((a, b) => a.name.localeCompare(b.name)) });
+      }
+      return groups;
+    }
+
+    // 'name'（既定）
+    return [...elements].sort((a, b) => a.name.localeCompare(b.name)).map((element) => ({ type: 'element' as const, element }));
+  }
+
   /**
    * 現在の登録内容で、式要素の希望データ型がオーバーフローを回避できるかを事前に確認する
    * （「コードを提案」を実行しなくても一覧上で分かるようにする）。
@@ -162,11 +307,72 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
     }
   }
 
+  /**
+   * 式が数学関数の一般名（sin, sqrt等）で関数を呼び出している場合、一覧上は「参照(未登録)」に
+   * 見えてしまう（一般名そのものに一致する要素は存在しないため）。実際にはFR-16の関数選定で
+   * 具体的な登録済み関数要素へ解決されるので、その解決結果を表示用に求める（簡易版:
+   * 引数の値域による絞り込みのみ行い、スケールの完全一致優先は行わない。実際のコード生成
+   * （scalePlan.ts）はより厳密な選定を別途行う）。
+   */
+  private resolveFunctionRef(
+    formulaAst: Expr,
+    refName: string,
+    formulaBlockPath: string[] | undefined
+  ): { name: string; unresolvedReason?: string } {
+    const direct = this.model.get(refName);
+    if (direct && direct.kind === 'function') {
+      if (!isBlockPathVisibleFrom(formulaBlockPath, direct.blockPath)) {
+        return { name: refName, unresolvedReason: 'この式のスコープから見えない位置（別のブロックの中）にあります' };
+      }
+      return { name: refName };
+    }
+    const mathKind = MATH_FUNCTION_ALIASES[refName];
+    if (!mathKind) return { name: refName };
+
+    const callNode = findFirstCallByName(formulaAst, refName);
+    if (!callNode || callNode.args.length !== 1) return { name: refName };
+
+    try {
+      const argRange = inferRealRange(callNode.args[0], this.model, new Map());
+      const argNode = callNode.args[0];
+      const argScale =
+        argNode.type === 'ident' && this.model.get(argNode.name)?.kind === 'value'
+          ? Fraction.fromReal((this.model.get(argNode.name) as Extract<Element, { kind: 'value' }>).scale)
+          : Fraction.of(1);
+      // ブロックのスコープから見えない関数要素は候補から除外する（実際のコード生成と同じ扱い）
+      const candidates = this.model
+        .getAllElements()
+        .filter((e): e is FunctionElement => e.kind === 'function' && isBlockPathVisibleFrom(formulaBlockPath, e.blockPath));
+      const selection = selectFunction(mathKind, argRange, argScale, candidates);
+      if (!selection) {
+        return { name: refName, unresolvedReason: `適合する登録済み関数要素が見つかりません（${mathKind}）` };
+      }
+      return { name: selection.element.name };
+    } catch {
+      return { name: refName };
+    }
+  }
+
   getTreeItem(node: Node): vscode.TreeItem {
     if (node.type === 'group') {
       const item = new vscode.TreeItem(node.label, vscode.TreeItemCollapsibleState.Expanded);
-      item.contextValue = 'group';
+      item.contextValue = 'componentGroup';
       item.iconPath = new vscode.ThemeIcon('folder');
+      return item;
+    }
+    if (node.type === 'fileGroup') {
+      const item = new vscode.TreeItem(node.file === '' ? '未割り当て' : node.file, vscode.TreeItemCollapsibleState.Expanded);
+      item.contextValue = 'fileGroup';
+      item.iconPath = new vscode.ThemeIcon('folder-opened');
+      return item;
+    }
+    if (node.type === 'block') {
+      const item = new vscode.TreeItem(node.path[node.path.length - 1], vscode.TreeItemCollapsibleState.Collapsed);
+      item.contextValue = 'block';
+      item.iconPath = new vscode.ThemeIcon('package');
+      item.description = `コードブロック${node.path.length > 1 ? ` (${node.path.slice(0, -1).join(' / ')} の中)` : ''}`;
+      item.tooltip =
+        'このブロックの中の式・値・関数は、外側の要素を参照できますが、外側からはこのブロックの中の要素を参照できません。';
       return item;
     }
     if (node.type === 'detail') {
@@ -189,11 +395,23 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
       return item;
     }
     if (node.type === 'ref') {
-      const el = this.model.get(node.refName);
-      const label = el ? elementLabel(el) : node.refName;
+      const effectiveName = node.resolvedName ?? node.refName;
+      const el = this.model.get(effectiveName);
+      const label = el ? elementLabel(el) : effectiveName;
       const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
-      item.description = el ? `参照 (${el.kind})` : '参照 (未登録)';
-      item.iconPath = el ? iconFor(el) : new vscode.ThemeIcon('warning');
+      if (node.unresolvedReason) {
+        item.description = `！${node.refName}() (${node.unresolvedReason})`;
+        item.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'));
+        item.tooltip = node.unresolvedReason;
+      } else if (node.resolvedName) {
+        // sin等の一般名で呼ばれているが、FR-16の関数選定により具体的な登録済み関数要素へ解決できた場合
+        item.description = `参照 (${node.refName}() として選定)`;
+        item.iconPath = el ? iconFor(el) : new vscode.ThemeIcon('symbol-method');
+        item.tooltip = `計算式では '${node.refName}(...)' と一般名で呼ばれていますが、値域・型に基づき '${effectiveName}' が選定されます（FR-16）。`;
+      } else {
+        item.description = el ? `参照 (${el.kind})` : '参照 (未登録)';
+        item.iconPath = el ? iconFor(el) : new vscode.ThemeIcon('warning');
+      }
       item.contextValue = 'ref';
       return item;
     }
@@ -205,11 +423,9 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
     if (el.kind === 'unregistered') {
       item.description = `！未登録 (候補: ${el.originHint === 'function' ? '関数' : '値/式'})`;
     } else {
+      // 所属コンポーネント／ブロックは常にツリーの階層構造（グループ・ブロックノード）自体が
+      // 示しているため、ここでは二重表示しない（FR-32）。
       const parts = [statusOf(el)];
-      // コンポーネント別グループ表示ではグループ自体が所属を示すため、二重表示を避ける（FR-32）
-      if (this.sortMode !== 'component') {
-        parts.push(el.componentId === '' ? '(ルート)' : el.componentId);
-      }
       if (el.kind === 'formula') {
         const check = this.getFormulaTypeCheck(el);
         if (check.status === 'diff') {
@@ -229,6 +445,12 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
   getChildren(node?: Node): Node[] {
     if (!node) return this.getRootNodes();
     if (node.type === 'group') {
+      return this.getBlockChildren(node.id, []);
+    }
+    if (node.type === 'block') {
+      return this.getBlockChildren(node.componentId, node.path);
+    }
+    if (node.type === 'fileGroup') {
       return node.elements.map((element) => ({ type: 'element', element }));
     }
     if (node.type === 'element') {
@@ -237,70 +459,24 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
     return [];
   }
 
+  /**
+   * コンポーネント／コードブロックの階層構造は、並び順設定に関わらず常にツリーの骨格として表示する
+   * （並び順は各階層内の要素の並べ方だけに影響する。{@link buildLeafNodes} 参照）。
+   * 少なくとも1つの要素（ブロックの中に限らず）を持つコンポーネントだけを一覧に出す。
+   */
   private getRootNodes(): Node[] {
     const all = this.model.getAllAsList();
-
-    switch (this.sortMode) {
-      case 'name':
-        return [...all].sort((a, b) => a.name.localeCompare(b.name)).map((element) => ({ type: 'element', element }));
-
-      case 'component': {
-        const groups = new Map<string, ElementOrUnregistered[]>();
-        for (const el of all) {
-          const componentId = el.kind === 'unregistered' ? this.unregisteredComponentId(el) : el.componentId;
-          const list = groups.get(componentId) ?? [];
-          list.push(el);
-          groups.set(componentId, list);
-        }
-        return [...groups.entries()]
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([id, elements]) => ({
-            type: 'group' as const,
-            id,
-            label: id === '' ? '(プロジェクトルート)' : id,
-            elements: elements.sort((a, b) => a.name.localeCompare(b.name))
-          }));
-      }
-
-      case 'bookmark': {
-        const bookmarked = all.filter((e): e is Element => e.kind !== 'unregistered' && !!e.bookmark);
-        const unbookmarked = all.filter((e) => e.kind === 'unregistered' || !(e as Element).bookmark);
-        bookmarked.sort((a, b) => {
-          const ba = (a as Element).bookmark!;
-          const bb = (b as Element).bookmark!;
-          if (ba.file !== bb.file) return ba.file.localeCompare(bb.file);
-          return ba.line - bb.line;
-        });
-        unbookmarked.sort((a, b) => a.name.localeCompare(b.name));
-        return [...bookmarked, ...unbookmarked].map((element) => ({ type: 'element', element }));
-      }
-
-      case 'file': {
-        const byFile = new Map<string, Element[]>();
-        const unassigned: ElementOrUnregistered[] = [];
-        for (const el of all) {
-          if (el.kind !== 'unregistered' && el.bookmark) {
-            const list = byFile.get(el.bookmark.file) ?? [];
-            list.push(el);
-            byFile.set(el.bookmark.file, list);
-          } else {
-            unassigned.push(el);
-          }
-        }
-        const groups: Node[] = [...byFile.entries()]
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([file, elements]) => ({
-            type: 'group' as const,
-            id: file,
-            label: file,
-            elements: elements.sort((a, b) => (a.bookmark?.line ?? 0) - (b.bookmark?.line ?? 0))
-          }));
-        if (unassigned.length > 0) {
-          groups.push({ type: 'group', id: UNASSIGNED_GROUP_ID, label: '未割り当て', elements: unassigned });
-        }
-        return groups;
-      }
+    const componentIds = new Set<string>();
+    for (const el of all) {
+      componentIds.add(el.kind === 'unregistered' ? this.unregisteredComponentId(el) : el.componentId);
     }
+    return [...componentIds]
+      .sort((a, b) => a.localeCompare(b))
+      .map((id) => ({
+        type: 'group' as const,
+        id,
+        label: id === '' ? '(プロジェクトルート)' : id
+      }));
   }
 
   private getDetailNodes(el: ElementOrUnregistered): Node[] {
@@ -374,8 +550,23 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
       try {
         const ast = parseExpression(el.expression);
         const result = analyzeExpr(ast, el.name, this.model);
-        for (const name of [...result.referencedElementNames, ...result.referencedFunctionNames]) {
-          nodes.push({ type: 'ref', refName: name });
+        for (const name of result.referencedElementNames) {
+          const refEl = this.model.get(name);
+          const outOfScope = refEl && !isBlockPathVisibleFrom(el.blockPath, refEl.blockPath);
+          nodes.push({
+            type: 'ref',
+            refName: name,
+            unresolvedReason: outOfScope ? 'この式のスコープから見えない位置（別のブロックの中）にあります' : undefined
+          });
+        }
+        for (const name of result.referencedFunctionNames) {
+          const resolved = this.resolveFunctionRef(ast, name, el.blockPath);
+          nodes.push({
+            type: 'ref',
+            refName: name,
+            resolvedName: resolved.name !== name ? resolved.name : undefined,
+            unresolvedReason: resolved.unresolvedReason
+          });
         }
       } catch (e) {
         const message = e instanceof ParseError ? e.message : String(e);
@@ -416,13 +607,15 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
         description: String(el.returnScale),
         edit: { ownerName, field: 'returnScale' }
       });
-      nodes.push({
-        type: 'detail',
-        label: '精度',
-        description: String(el.precision),
-        tooltip: '参考情報として登録・表示するのみで、関数選定（FR-16）の判定条件（型・単位・倍率・有効範囲）には使われません。',
-        edit: { ownerName, field: 'precision' }
-      });
+      if (el.mathFunction === 'convert') {
+        nodes.push({
+          type: 'detail',
+          label: '変換係数',
+          description: el.conversionFactor !== undefined ? String(el.conversionFactor) : '(未設定、1として扱う)',
+          tooltip: '単位変換のプレビュー計算に使う係数（real_output = real_input × 係数）。mathFunctionがconvertの場合のみ使用します。',
+          edit: { ownerName, field: 'conversionFactor' }
+        });
+      }
     }
 
     if (el.bookmark) {

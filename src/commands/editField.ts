@@ -176,10 +176,10 @@ async function buildUpdatedElement(el: Element, field: EditFieldTarget['field'])
         if (v === undefined) return undefined;
         return { ...el, returnScale: v };
       }
-      case 'precision': {
-        const v = await promptNumber(`'${el.name}' の精度`, el.precision);
-        if (v === undefined) return undefined;
-        return { ...el, precision: v };
+      case 'conversionFactor': {
+        const result = await promptOptionalNumber(`'${el.name}' の変換係数（mathFunctionがconvertの場合のみ使用。real_output = real_input × 係数）`, el.conversionFactor);
+        if (result === undefined) return undefined;
+        return { ...el, conversionFactor: result.value };
       }
       default:
         return undefined;
