@@ -1,9 +1,9 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
-import type { BlockVisibility, Component, Element, ElementKind, MathFunctionKind } from '../model/types';
+import type { AngleUnit, BlockVisibility, Component, Element, ElementKind, MathFunctionKind } from '../model/types';
 import type { DataType } from '../model/dataTypes';
 import { ALL_DATA_TYPES } from '../model/dataTypes';
-import { MATH_FUNCTION_ALIASES, MATH_FUNCTION_KINDS } from '../model/types';
+import { FORWARD_TRIG_KINDS, INVERSE_TRIG_KINDS, MATH_FUNCTION_ALIASES, MATH_FUNCTION_KINDS, UNITLESS_KINDS } from '../model/types';
 import { isValidCIdentifier, validateElement } from '../model/validation';
 
 export interface ElementFormOptions {
@@ -36,6 +36,12 @@ function dataTypeOptions(selected: DataType | undefined): string {
 
 function mathFunctionOptions(selected: MathFunctionKind | undefined): string {
   return MATH_FUNCTION_KINDS.map((k) => `<option value="${k}" ${k === selected ? 'selected' : ''}>${k}</option>`).join('');
+}
+
+/** sin/cos/tan/asin/acos/atan用の角度単位（radian/degree）選択肢。 */
+function angleUnitOptions(selected: AngleUnit): string {
+  const units: AngleUnit[] = ['radian', 'degree'];
+  return units.map((u) => `<option value="${u}" ${u === selected ? 'selected' : ''}>${u}</option>`).join('');
 }
 
 function componentOptions(components: Component[], selected: string): string {
@@ -189,7 +195,12 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
     <select id="fn-mathFunction">${mathFunctionOptions(fn?.mathFunction ?? 'sqrt')}</select>
     <div class="row">
       <div><label>引数の型</label><select id="fn-argType">${dataTypeOptions(fn?.argType ?? 'INT32')}</select></div>
-      <div><label>引数の単位（任意）</label><input type="text" id="fn-argUnit" value="${esc(fn?.argUnit ?? '')}" /></div>
+      <div id="fn-argUnit-wrap"><label>引数の単位（任意）</label><input type="text" id="fn-argUnit" value="${esc(fn?.argUnit ?? '')}" /></div>
+      <div id="fn-argAngleUnit-wrap" style="display:none">
+        <label>引数の角度単位</label>
+        <select id="fn-argAngleUnit">${angleUnitOptions(fn?.angleUnit ?? 'radian')}</select>
+      </div>
+      <div id="fn-argUnitless-note" style="display:none"><label>引数の単位</label><div>(無次元)</div></div>
     </div>
     <div class="row">
       <div><label>引数の倍率</label><input type="number" id="fn-argScale" value="${fn?.argScale ?? 1}" step="any" /></div>
@@ -198,7 +209,12 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
     </div>
     <div class="row">
       <div><label>戻り値の型</label><select id="fn-returnType">${dataTypeOptions(fn?.returnType ?? 'INT32')}</select></div>
-      <div><label>戻り値の単位（任意）</label><input type="text" id="fn-returnUnit" value="${esc(fn?.returnUnit ?? '')}" /></div>
+      <div id="fn-returnUnit-wrap"><label>戻り値の単位（任意）</label><input type="text" id="fn-returnUnit" value="${esc(fn?.returnUnit ?? '')}" /></div>
+      <div id="fn-returnAngleUnit-wrap" style="display:none">
+        <label>戻り値の角度単位</label>
+        <select id="fn-returnAngleUnit">${angleUnitOptions(fn?.angleUnit ?? 'radian')}</select>
+      </div>
+      <div id="fn-returnUnitless-note" style="display:none"><label>戻り値の単位</label><div>(無次元)</div></div>
       <div><label>戻り値の倍率</label><input type="number" id="fn-returnScale" value="${fn?.returnScale ?? 1}" step="any" /></div>
     </div>
     <label>変換係数（数学関数が「convert」の場合のみ使用。任意項目。real_output = real_input × 係数）</label>
@@ -216,6 +232,26 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
 
   // --- 入力補完（FR-07, AC-09） ---
   const AUTOCOMPLETE_CANDIDATES = ${JSON.stringify(buildAutocompleteCandidates(model))};
+
+  // --- 三角関数の角度単位選択（sin/cos/tanは引数、asin/acos/atanは戻り値がradian/degree選択式） ---
+  // --- sqrt/absは引数・戻り値とも単位欄自体を持たない（常に無次元） ---
+  const FORWARD_TRIG_KINDS = ${JSON.stringify(FORWARD_TRIG_KINDS)};
+  const INVERSE_TRIG_KINDS = ${JSON.stringify(INVERSE_TRIG_KINDS)};
+  const UNITLESS_KINDS = ${JSON.stringify(UNITLESS_KINDS)};
+  function updateFunctionKindUI() {
+    const mf = document.getElementById('fn-mathFunction').value;
+    const isForward = FORWARD_TRIG_KINDS.includes(mf);
+    const isInverse = INVERSE_TRIG_KINDS.includes(mf);
+    const isUnitless = UNITLESS_KINDS.includes(mf);
+    document.getElementById('fn-argUnit-wrap').style.display = isForward || isInverse || isUnitless ? 'none' : '';
+    document.getElementById('fn-argAngleUnit-wrap').style.display = isForward ? '' : 'none';
+    document.getElementById('fn-argUnitless-note').style.display = isUnitless ? '' : 'none';
+    document.getElementById('fn-returnUnit-wrap').style.display = isForward || isInverse || isUnitless ? 'none' : '';
+    document.getElementById('fn-returnAngleUnit-wrap').style.display = isInverse ? '' : 'none';
+    document.getElementById('fn-returnUnitless-note').style.display = isUnitless ? '' : 'none';
+  }
+  document.getElementById('fn-mathFunction').addEventListener('change', updateFunctionKindUI);
+  updateFunctionKindUI();
 
   // --- 所属ブロック選択（コンポーネントごとの選択肢。コンポーネント変更時に選択肢を差し替える） ---
   const BLOCK_NAMES_BY_COMPONENT = ${JSON.stringify(blockNamesByComponent)};
@@ -357,8 +393,12 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
 
   // 式の入力が「name = 式」の形になっており、要素名が未入力の場合は、
   // name部分を要素名として自動的に採用する（式部分だけを実際の計算式として扱う）。
+  // 注意: このコード全体が renderHtml() 側の外側テンプレートリテラル(バッククォート)に
+  // 埋め込まれた「文字列」であるため、\s 等の非対応エスケープシーケンスはコンパイル時に
+  // バックスラッシュごと消えてしまう（\s → s）。ブラウザ側で正しい正規表現として復元されるよう、
+  // ここでは \\s のように二重にエスケープする必要がある（実際にこの箇所で1度発生した不具合）。
   function extractNameFromAssignment(expression) {
-    const m = expression.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^=].*)$/s);
+    const m = expression.match(/^\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*=\\s*([^=].*)$/s);
     if (!m) return undefined;
     return { name: m[1], expression: m[2].trim() };
   }
@@ -415,16 +455,43 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
       });
     } else if (kind === 'function') {
       const conversionFactorRaw = document.getElementById('fn-conversionFactor').value.trim();
+      const mathFunction = document.getElementById('fn-mathFunction').value;
+      const isForwardTrig = FORWARD_TRIG_KINDS.includes(mathFunction);
+      const isInverseTrig = INVERSE_TRIG_KINDS.includes(mathFunction);
+      const isUnitless = UNITLESS_KINDS.includes(mathFunction);
+      // sin/cos/tanは引数側、asin/acos/atanは戻り値側がradian/degreeの選択式（もう片方は無次元）。
+      // sqrt/absは引数・戻り値とも常に無次元（単位欄自体を持たない）。
+      let angleUnit;
+      let argUnit;
+      let returnUnit;
+      if (isForwardTrig) {
+        angleUnit = document.getElementById('fn-argAngleUnit').value;
+        argUnit = angleUnit;
+        returnUnit = undefined;
+      } else if (isInverseTrig) {
+        angleUnit = document.getElementById('fn-returnAngleUnit').value;
+        argUnit = undefined;
+        returnUnit = angleUnit;
+      } else if (isUnitless) {
+        angleUnit = undefined;
+        argUnit = undefined;
+        returnUnit = undefined;
+      } else {
+        angleUnit = undefined;
+        argUnit = document.getElementById('fn-argUnit').value.trim() || undefined;
+        returnUnit = document.getElementById('fn-returnUnit').value.trim() || undefined;
+      }
       payload = Object.assign(payload, {
-        mathFunction: document.getElementById('fn-mathFunction').value,
+        mathFunction,
         argType: document.getElementById('fn-argType').value,
-        argUnit: document.getElementById('fn-argUnit').value.trim() || undefined,
+        argUnit,
         argScale: Number(document.getElementById('fn-argScale').value),
         argRange: { min: Number(document.getElementById('fn-argMin').value), max: Number(document.getElementById('fn-argMax').value) },
         returnType: document.getElementById('fn-returnType').value,
-        returnUnit: document.getElementById('fn-returnUnit').value.trim() || undefined,
+        returnUnit,
         returnScale: Number(document.getElementById('fn-returnScale').value),
-        conversionFactor: conversionFactorRaw === '' ? undefined : Number(conversionFactorRaw)
+        conversionFactor: conversionFactorRaw === '' ? undefined : Number(conversionFactorRaw),
+        angleUnit
       });
     }
 
@@ -569,7 +636,8 @@ function buildElement(payload: Record<string, unknown>, name: string, existing?:
       returnType: payload.returnType as DataType,
       returnUnit: payload.returnUnit as string | undefined,
       returnScale: Number(payload.returnScale),
-      conversionFactor: payload.conversionFactor === undefined ? undefined : Number(payload.conversionFactor)
+      conversionFactor: payload.conversionFactor === undefined ? undefined : Number(payload.conversionFactor),
+      angleUnit: payload.angleUnit as AngleUnit | undefined
     };
   }
   throw new Error(`不明な種別です: ${String(kind)}`);

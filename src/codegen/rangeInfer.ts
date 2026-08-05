@@ -1,54 +1,34 @@
 import type { Expr } from '../parser/ast';
 import { parseExpression } from '../parser/parser';
 import type { ElementLookup } from '../parser/analyze';
-import type { MathFunctionKind, Range } from '../model/types';
+import type { AngleUnit, MathFunctionKind, Range } from '../model/types';
 import { MATH_FUNCTION_ALIASES } from '../model/types';
+import { applyAngleAwareMathFunction } from '../eval/evaluate';
 
 export class RangeInferError extends Error {}
 
 const SAMPLE_COUNT = 33;
-
-function mathFn(kind: Exclude<MathFunctionKind, 'convert'>): (x: number) => number {
-  switch (kind) {
-    case 'sin':
-      return Math.sin;
-    case 'cos':
-      return Math.cos;
-    case 'tan':
-      return Math.tan;
-    case 'asin':
-      return Math.asin;
-    case 'acos':
-      return Math.acos;
-    case 'atan':
-      return Math.atan;
-    case 'sqrt':
-      return Math.sqrt;
-    case 'abs':
-      return Math.abs;
-  }
-}
 
 /**
  * 数学関数の出力値域を推定する（簡易な値域見積もり。8章の前提どおり厳密な数値解析は対象外）。
  * sin/cos/tan等の非単調な関数には、定義域を等間隔サンプリングする汎用的な近似手法を使う。
  * 'convert'（単位変換）は単一の数学的定義を持たないため、登録済みの変換係数を使った
  * 単純な線形変換として扱う（conversionFactor省略時は1＝変換なしとして扱う）。
+ * angleUnitは三角関数（sin/cos/tan/asin/acos/atan）の角度側の単位（radian/degree）。
  */
-export function estimateFunctionOutputRange(kind: MathFunctionKind, domain: Range, conversionFactor?: number): Range {
+export function estimateFunctionOutputRange(kind: MathFunctionKind, domain: Range, conversionFactor?: number, angleUnit?: AngleUnit): Range {
   if (kind === 'convert') {
     const factor = conversionFactor ?? 1;
     const a = domain.min * factor;
     const b = domain.max * factor;
     return { min: Math.min(a, b), max: Math.max(a, b) };
   }
-  const fn = mathFn(kind);
   let min = Infinity;
   let max = -Infinity;
   const steps = SAMPLE_COUNT - 1;
   for (let i = 0; i <= steps; i++) {
     const t = domain.min + ((domain.max - domain.min) * i) / (steps || 1);
-    const y = fn(t);
+    const y = applyAngleAwareMathFunction(kind, t, angleUnit);
     if (Number.isFinite(y)) {
       if (y < min) min = y;
       if (y > max) max = y;
@@ -153,7 +133,8 @@ export function inferRealRange(
       const kind: MathFunctionKind | undefined = el && el.kind === 'function' ? el.mathFunction : MATH_FUNCTION_ALIASES[expr.name];
       if (!kind) throw new RangeInferError(`未対応の関数です: ${expr.name}`);
       const conversionFactor = el && el.kind === 'function' ? el.conversionFactor : undefined;
-      return estimateFunctionOutputRange(kind, argRange, conversionFactor);
+      const angleUnit = el && el.kind === 'function' ? el.angleUnit : undefined;
+      return estimateFunctionOutputRange(kind, argRange, conversionFactor, angleUnit);
     }
   }
   throw new RangeInferError('値域を推定できないノードです');

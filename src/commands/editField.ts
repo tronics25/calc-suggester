@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
-import type { Element, MathFunctionKind } from '../model/types';
-import { MATH_FUNCTION_KINDS } from '../model/types';
+import type { AngleUnit, Element, MathFunctionKind } from '../model/types';
+import { FORWARD_TRIG_KINDS, INVERSE_TRIG_KINDS, MATH_FUNCTION_KINDS } from '../model/types';
 import { ALL_DATA_TYPES, type DataType } from '../model/dataTypes';
 import { validateElement } from '../model/validation';
 import type { ElementsTreeProvider, EditFieldTarget } from '../views/elementsTreeProvider';
@@ -180,6 +180,22 @@ async function buildUpdatedElement(el: Element, field: EditFieldTarget['field'])
         const result = await promptOptionalNumber(`'${el.name}' の変換係数（mathFunctionがconvertの場合のみ使用。real_output = real_input × 係数）`, el.conversionFactor);
         if (result === undefined) return undefined;
         return { ...el, conversionFactor: result.value };
+      }
+      case 'angleUnit': {
+        const picked = await vscode.window.showQuickPick(['radian', 'degree'], {
+          placeHolder: `角度の単位を選択（現在: ${el.angleUnit ?? 'radian'}）`
+        });
+        if (picked === undefined) return undefined;
+        const angleUnit = picked as AngleUnit;
+        // sin/cos/tanは引数側、asin/acos/atanは戻り値側に同じ文字列を併せて設定する
+        // （表示・convert関数の自動選定でのマッチングのため）。もう片方は無次元のため未設定にする。
+        if (FORWARD_TRIG_KINDS.includes(el.mathFunction)) {
+          return { ...el, angleUnit, argUnit: angleUnit, returnUnit: undefined };
+        }
+        if (INVERSE_TRIG_KINDS.includes(el.mathFunction)) {
+          return { ...el, angleUnit, returnUnit: angleUnit, argUnit: undefined };
+        }
+        return { ...el, angleUnit };
       }
       default:
         return undefined;

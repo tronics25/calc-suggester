@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { describe, expect, it, afterEach } from 'vitest';
 import { resolveBookmarkLine } from '../src/bookmarks/bookmarkManager';
 import type { Bookmark } from '../src/model/types';
+import { ProjectModel } from '../src/model/projectModel';
 
 function bookmarkAt(line: number, anchor: string): Bookmark {
   return { file: 'src/motor/control.c', line, anchor, resolved: true };
@@ -41,5 +45,37 @@ describe('resolveBookmarkLine (FR-23f/g)', () => {
     const result = resolveBookmarkLine(lines, bookmarkAt(2, 'int32_t omega = 0;'));
     expect(result.resolved).toBe(false);
     expect(result.matchCount).toBe(2);
+  });
+});
+
+describe('clearing a bookmark (calcSuggester.clearBookmark と同じ更新経路)', () => {
+  let tmpDir: string;
+
+  afterEach(() => {
+    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('removes the bookmark from an element and the removal survives a reload', () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'calc-suggester-test-'));
+    const model = new ProjectModel(tmpDir);
+    model.upsertElement({
+      kind: 'value',
+      name: 'x',
+      componentId: '',
+      range: { min: 0, max: 100 },
+      dataType: 'INT32',
+      scale: 1,
+      bookmark: bookmarkAt(3, 'int32_t x = 0;')
+    });
+    expect(model.get('x')?.bookmark).toBeDefined();
+
+    // calcSuggester.clearBookmark と同じ更新方法: bookmark を undefined にして upsert する
+    const el = model.get('x')!;
+    model.upsertElement({ ...el, bookmark: undefined });
+    expect(model.get('x')?.bookmark).toBeUndefined();
+
+    // ディスクへの保存内容そのものからも消えていること（再読み込みで復活しない）を確認する
+    model.reload();
+    expect(model.get('x')?.bookmark).toBeUndefined();
   });
 });

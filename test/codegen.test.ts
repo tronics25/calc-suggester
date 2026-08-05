@@ -261,6 +261,23 @@ describe('generateCode — overflow avoidance and type widening (FR-18, FR-18a)'
     expect(result.typeDiff).toEqual({ preferred: 'INT32', actual: 'INT64' });
     expect(result.statement).toContain('int64_t big');
   });
+
+  it('widens to a signed type (INT64) rather than a same-width unsigned type (UINT32) when overflow avoidance would otherwise pick unsigned (MISRA-C mixing avoidance)', () => {
+    const model = new FakeModel([
+      // 2,000,000,000 + 2,000,000,000 = 4,000,000,000 は INT32(最大約21.4億)には収まらないが、
+      // UINT32(最大約42.9億)には収まってしまう。符号なしへは倒さず、より広い符号付き(INT64)を選ぶこと。
+      value({ name: 'a', scale: 1, range: { min: 0, max: 2_000_000_000 }, dataType: 'INT32', assumedValue: 1000 }),
+      value({ name: 'b', scale: 1, range: { min: 0, max: 2_000_000_000 }, dataType: 'INT32', assumedValue: 1000 }),
+      formula({ name: 'sum', expression: 'a + b', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('sum', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.resultType).toBe('INT64');
+    expect(result.statement).toContain('int64_t');
+    expect(result.statement).not.toContain('uint32_t');
+    expect(result.statement).not.toContain('UINT32');
+  });
 });
 
 describe('generateCode — explicit casts only where actually needed (FR-18b/c/d)', () => {
@@ -659,5 +676,315 @@ describe('generateCode — code blocks with Public/Private visibility (no nestin
     ]);
     const result = generateCode('result', model);
     expect(result.status).toBe('ok');
+  });
+});
+
+describe('generateCode — automatic unit-bridging convert insertion', () => {
+  // テーブル参照方式のatanがdegreeで結果を返し、sinはradianの引数を要求する、という
+  // ユーザー報告のシナリオ（sin(atan(x))）を再現する。
+  const atanDeg = fn({
+    name: 'atan_i32',
+    mathFunction: 'atan',
+    argType: 'INT32',
+    argScale: 1,
+    returnType: 'INT32',
+    returnScale: 100,
+    returnUnit: 'degree',
+    angleUnit: 'degree'
+  });
+  const sinRad = fn({
+    name: 'sin_i32',
+    mathFunction: 'sin',
+    argType: 'INT32',
+    argScale: 1000,
+    argUnit: 'radian',
+    returnType: 'INT32',
+    returnScale: 1000
+  });
+  const degToRad = fn({
+    name: 'deg_to_rad',
+    mathFunction: 'convert',
+    argType: 'INT32',
+    argScale: 100,
+    argUnit: 'degree',
+    returnType: 'INT32',
+    returnScale: 1000,
+    returnUnit: 'radian',
+    conversionFactor: Math.PI / 180
+  });
+
+  it('inserts the registered convert function when a function\'s return unit differs from the consuming function\'s argument unit', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: -1000, max: 1000 } }),
+      atanDeg,
+      sinRad,
+      degToRad,
+      formula({ name: 'result', expression: 'sin(atan(x))', requiredPrecision: 3, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toContain('deg_to_rad(');
+    expect(result.statement).toContain('atan_i32(');
+    expect(result.statement).toContain('sin_i32(');
+    // atanの結果がdeg_to_radへ、その結果がsin_i32へ渡る入れ子構造になっていること
+    expect(result.statement).toMatch(/sin_i32\(.*deg_to_rad\(.*atan_i32\(.*x.*\).*\).*\)/s);
+    expect(result.unitConversionsInserted).toHaveLength(1);
+    expect(result.unitConversionsInserted[0]).toContain('atan_i32');
+    expect(result.unitConversionsInserted[0]).toContain('sin_i32');
+    expect(result.unitConversionsInserted[0]).toContain('deg_to_rad');
+  });
+
+  it('does not insert a conversion when the units already match', () => {
+    const sinDeg = fn({
+      name: 'sin_i32_deg',
+      mathFunction: 'sin',
+      argType: 'INT32',
+      argScale: 100,
+      argUnit: 'degree',
+      angleUnit: 'degree',
+      returnType: 'INT32',
+      returnScale: 1000
+    });
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: -1000, max: 1000 } }),
+      atanDeg,
+      sinDeg,
+      degToRad,
+      formula({ name: 'result', expression: 'sin(atan(x))', requiredPrecision: 3, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).not.toContain('deg_to_rad(');
+    expect(result.unitConversionsInserted).toHaveLength(0);
+  });
+
+  it('does not insert a conversion (and does not error) when no matching convert function is registered', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: -1000, max: 1000 } }),
+      atanDeg,
+      sinRad,
+      // degToRad は登録しない
+      formula({ name: 'result', expression: 'sin(atan(x))', requiredPrecision: 3, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).not.toContain('deg_to_rad');
+    expect(result.unitConversionsInserted).toHaveLength(0);
+  });
+
+  it('does not insert a conversion when the argument is not itself a function call', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: -1, max: 1 }, unit: 'degree' }),
+      sinRad,
+      degToRad,
+      formula({ name: 'result', expression: 'sin(x)', requiredPrecision: 3, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).not.toContain('deg_to_rad');
+    expect(result.unitConversionsInserted).toHaveLength(0);
+  });
+});
+
+describe('generateCode — angleUnit fixes the degree-labeled trig double-conversion bug (user-reported)', () => {
+  // atan_i32 は returnUnit:'degree' かつ angleUnit:'degree' を持つ（戻り値が実際に度単位で
+  // 計算されるようになる）。degToRadは度→ラジアン変換、sin_i32はラジアンの引数を取る。
+  // angleUnit修正前は、atan_i32の戻り値が実際にはラジアンのまま度と誤ラベルされていたため、
+  // deg_to_radでさらにラジアン変換されて二重変換となり、シミュレーション値が物理的に誤っていた。
+  const atanDeg = fn({
+    name: 'atan_i32',
+    mathFunction: 'atan',
+    argType: 'INT32',
+    argScale: 1,
+    returnType: 'INT32',
+    returnScale: 100,
+    returnUnit: 'degree',
+    angleUnit: 'degree'
+  });
+  const sinRad = fn({
+    name: 'sin_i32',
+    mathFunction: 'sin',
+    argType: 'INT32',
+    argScale: 1000,
+    argUnit: 'radian',
+    returnType: 'INT32',
+    returnScale: 1000
+  });
+  const degToRad = fn({
+    name: 'deg_to_rad',
+    mathFunction: 'convert',
+    argType: 'INT32',
+    argScale: 100,
+    argUnit: 'degree',
+    returnType: 'INT32',
+    returnScale: 1000,
+    returnUnit: 'radian',
+    conversionFactor: Math.PI / 180
+  });
+
+  it('computes sin(atan(x)) correctly (no double conversion) once atan_i32 declares angleUnit: degree', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 1 }),
+      atanDeg,
+      sinRad,
+      degToRad,
+      formula({ name: 'result', expression: 'sin(atan(x))', requiredPrecision: 6, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    const expected = Math.sin(Math.atan(1));
+    expect(result.fixedPointPreviewValue).toBeCloseTo(expected, 2);
+  });
+});
+
+describe('generateCode — fixed-point simulation preview (実行結果シミュレーション)', () => {
+  it('shows a fixed-point result that truncates, differing from the exact real-number preview', () => {
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 7 }),
+      value({ name: 'b', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 2 }),
+      formula({ name: 'result', expression: 'a / b', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    // 仕様上の（実数の）計算結果は 3.5
+    expect(result.previewValue).toBe(3.5);
+    // 生成コードは整数除算のため、実際には 7/2 が切り捨てられて 3 になる
+    expect(result.fixedPointRawValue).toBe('3');
+    expect(result.fixedPointPreviewValue).toBe(3);
+  });
+
+  it('matches the real-number preview exactly when there is no truncation (evenly divisible)', () => {
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 8 }),
+      value({ name: 'b', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 2 }),
+      formula({ name: 'result', expression: 'a / b', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.previewValue).toBe(4);
+    expect(result.fixedPointRawValue).toBe('4');
+    expect(result.fixedPointPreviewValue).toBe(4);
+  });
+
+  it('respects live input overrides for the fixed-point simulation, same as the real-number preview', () => {
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 7 }),
+      value({ name: 'b', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 2 }),
+      formula({ name: 'result', expression: 'a / b', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model, { a: 9 });
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.previewValue).toBe(4.5);
+    expect(result.fixedPointRawValue).toBe('4');
+    expect(result.fixedPointPreviewValue).toBe(4);
+  });
+
+  it('reflects the zero-division guard fallback (0) in the fixed-point simulation when the denominator is actually zero', () => {
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 7 }),
+      value({ name: 'b', scale: 1, range: { min: -10, max: 10 }, assumedValue: 0 }),
+      formula({ name: 'result', expression: 'a / b', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.hasZeroDivisionGuard).toBe(true);
+    // 仕様上の（実数の）計算は 7/0 = Infinity のためプレビュー不能
+    expect(result.previewValue).toBeUndefined();
+    // 生成コードは if/else ガードにより、分母が実際に0のときはフォールバック値0を代入する。
+    // シミュレーションはその分岐を正しく再現し、意味のある値(0)を返す。
+    expect(result.fixedPointRawValue).toBe('0');
+    expect(result.fixedPointPreviewValue).toBe(0);
+  });
+
+  it('reflects the taken branch (non-zero denominator) of a zero-division guard in the simulation', () => {
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 8 }),
+      value({ name: 'b', scale: 1, range: { min: -10, max: 10 }, assumedValue: 2 }),
+      formula({ name: 'result', expression: 'a / b', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.hasZeroDivisionGuard).toBe(true);
+    expect(result.previewValue).toBe(4);
+    expect(result.fixedPointRawValue).toBe('4');
+    expect(result.fixedPointPreviewValue).toBe(4);
+  });
+
+  it('simulates a leaf value being quantized to its scale before arithmetic (small rounding error)', () => {
+    const model = new FakeModel([
+      // 0.503 は scale=100 で 50.3 -> 丸めて 50（実際にCの変数へ格納される整数値）
+      value({ name: 'a', scale: 100, range: { min: 0, max: 100 }, assumedValue: 0.503 }),
+      formula({ name: 'result', expression: 'a', requiredPrecision: 2, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.previewValue).toBe(0.503);
+    // 0.503 * 100 = 50.3 は四捨五入で 50 に量子化される -> 実際にCの変数へ格納される値は 50
+    expect(result.fixedPointRawValue).toBe('50');
+    // 実数換算（参考値）: 50 / スケール100 = 0.5
+    expect(result.fixedPointPreviewValue).toBeCloseTo(0.5, 10);
+  });
+
+  it('simulates a function call by requantizing the real math result at the return scale', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 100 }, assumedValue: 4 }),
+      fn({ name: 'sqrt_i32', mathFunction: 'sqrt', argRange: { min: 0, max: 1000 }, argScale: 1, returnScale: 1000 }),
+      formula({ name: 'result', expression: 'sqrt(x)', requiredPrecision: 3, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.previewValue).toBe(2);
+    expect(result.fixedPointRawValue).toBe('2000');
+    expect(result.fixedPointPreviewValue).toBe(2);
+  });
+
+  it('propagates the fixed-point simulation through a chain of formula references', () => {
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 7 }),
+      value({ name: 'b', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 2 }),
+      formula({ name: 'ratio', expression: 'a / b', requiredPrecision: 0, preferredDataType: 'INT32' }),
+      formula({ name: 'doubled', expression: 'ratio * 2', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('doubled', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    // 実数ベース: ratio=3.5, doubled=7
+    expect(result.previewValue).toBe(7);
+    // 固定小数点: ratio は 7/2 が切り捨てられ 3 になり、doubled = 3*2 = 6
+    expect(result.fixedPointRawValue).toBe('6');
+    expect(result.fixedPointPreviewValue).toBe(6);
+  });
+
+  it('shows the raw stored integer (not the real-equivalent) when a formula is a pure scale-adjusting copy of a value (user-reported scenario)', () => {
+    // ユーザー報告のシナリオ: hello の使用式は「world」のみ（world * 10000 ではない）。
+    // worldは100倍値(scale=100)で、helloの要求精度からスケールが1000000になるため、
+    // 生成コードには "world * 10000" という乗算が現れるが、これはスケール調整であって
+    // 式そのものに書かれた乗算ではない。よって仕様上の計算結果(実数)はworldの実数値と同じ(50)。
+    // 実行結果シミュレーションは、実際にhello変数へ格納される生の整数値
+    // (50の実数値 -> world上ではscale100で5000 -> helloのscale1000000へ換算して5000*200=50,000,000)
+    // を示すべきで、実数換算した50に丸めてしまってはいけない。
+    const model = new FakeModel([
+      value({ name: 'world', scale: 100, range: { min: 0, max: 1000000 }, assumedValue: 50 }),
+      formula({ name: 'hello', expression: 'world', requiredPrecision: 6, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('hello', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toContain('world * 10000');
+    expect(result.previewValue).toBe(50);
+    expect(result.fixedPointRawValue).toBe('50000000');
+    expect(result.fixedPointPreviewValue).toBe(50);
   });
 });

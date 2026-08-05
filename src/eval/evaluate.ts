@@ -1,7 +1,7 @@
 import type { Expr } from '../parser/ast';
 import { parseExpression } from '../parser/parser';
-import type { Element, MathFunctionKind } from '../model/types';
-import { MATH_FUNCTION_ALIASES, effectiveAssumedValue } from '../model/types';
+import type { AngleUnit, Element, MathFunctionKind } from '../model/types';
+import { FORWARD_TRIG_KINDS, INVERSE_TRIG_KINDS, MATH_FUNCTION_ALIASES, effectiveAssumedValue } from '../model/types';
 
 export class EvalError extends Error {}
 
@@ -110,13 +110,15 @@ export function evaluateExpr(node: Expr, lookup: EvalLookup, visiting: ReadonlyS
         const factor = el && el.kind === 'function' ? (el.conversionFactor ?? 1) : 1;
         return x * factor;
       }
-      return applyMathFunction(mathKind, x);
+      const angleUnit = el && el.kind === 'function' ? el.angleUnit : undefined;
+      return applyAngleAwareMathFunction(mathKind, x, angleUnit);
     }
   }
   throw new EvalError('評価できないノードです');
 }
 
-function applyMathFunction(kind: Exclude<MathFunctionKind, 'convert'>, x: number): number {
+/** codegen/scalePlan.ts の固定小数点シミュレーション（関数呼び出しの実数演算部分）からも再利用する。 */
+export function applyMathFunction(kind: Exclude<MathFunctionKind, 'convert'>, x: number): number {
   switch (kind) {
     case 'sin':
       return Math.sin(x);
@@ -135,4 +137,22 @@ function applyMathFunction(kind: Exclude<MathFunctionKind, 'convert'>, x: number
     case 'abs':
       return Math.abs(x);
   }
+}
+
+/**
+ * 角度単位（radian/degree）を考慮した数学関数の適用。
+ * sin/cos/tan は引数が角度（angleUnitが'degree'ならラジアンへ変換してからMath関数を適用）、
+ * asin/acos/atan は戻り値が角度（Math関数の結果＝ラジアンを、angleUnitが'degree'なら度へ変換）。
+ * それ以外（sqrt/abs）はangleUnitを無視しそのまま計算する。
+ * codegen/scalePlan.ts の固定小数点シミュレーションからも再利用する。
+ */
+export function applyAngleAwareMathFunction(kind: Exclude<MathFunctionKind, 'convert'>, x: number, angleUnit?: AngleUnit): number {
+  if (angleUnit === 'degree' && FORWARD_TRIG_KINDS.includes(kind)) {
+    return applyMathFunction(kind, (x * Math.PI) / 180);
+  }
+  const result = applyMathFunction(kind, x);
+  if (angleUnit === 'degree' && INVERSE_TRIG_KINDS.includes(kind)) {
+    return (result * 180) / Math.PI;
+  }
+  return result;
 }

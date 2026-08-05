@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
 import type { BlockVisibility, Element, ElementOrUnregistered, FormulaElement, FunctionElement, UnregisteredElement } from '../model/types';
-import { effectiveAssumedValue, isReferenceVisible, MATH_FUNCTION_ALIASES } from '../model/types';
+import { effectiveAssumedValue, FORWARD_TRIG_KINDS, INVERSE_TRIG_KINDS, isReferenceVisible, MATH_FUNCTION_ALIASES, UNITLESS_KINDS } from '../model/types';
 import type { DataType } from '../model/dataTypes';
 import { parseExpression, ParseError } from '../parser/parser';
 import type { Expr } from '../parser/ast';
@@ -74,7 +74,8 @@ export type EditableField =
   | 'returnType'
   | 'returnUnit'
   | 'returnScale'
-  | 'conversionFactor';
+  | 'conversionFactor'
+  | 'angleUnit';
 
 export interface EditFieldTarget {
   ownerName: string;
@@ -613,7 +614,20 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
         edit: { ownerName, field: 'mathFunction' }
       });
       nodes.push({ type: 'detail', label: '引数の型', description: el.argType, edit: { ownerName, field: 'argType' } });
-      nodes.push({ type: 'detail', label: '引数の単位', description: el.argUnit || '(無次元)', edit: { ownerName, field: 'argUnit' } });
+      if (FORWARD_TRIG_KINDS.includes(el.mathFunction)) {
+        // sin/cos/tan: 引数は角度（radian/degree選択式）
+        nodes.push({
+          type: 'detail',
+          label: '引数の角度単位',
+          description: el.angleUnit ?? 'radian',
+          edit: { ownerName, field: 'angleUnit' }
+        });
+      } else if (INVERSE_TRIG_KINDS.includes(el.mathFunction) || UNITLESS_KINDS.includes(el.mathFunction)) {
+        // asin/acos/atanの引数、sqrt/absの引数・戻り値: 無次元（単位指定不可）
+        nodes.push({ type: 'detail', label: '引数の単位', description: '(無次元)' });
+      } else {
+        nodes.push({ type: 'detail', label: '引数の単位', description: el.argUnit || '(無次元)', edit: { ownerName, field: 'argUnit' } });
+      }
       nodes.push({ type: 'detail', label: '引数の倍率', description: String(el.argScale), edit: { ownerName, field: 'argScale' } });
       nodes.push({
         type: 'detail',
@@ -628,12 +642,25 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
         edit: { ownerName, field: 'argRangeMax' }
       });
       nodes.push({ type: 'detail', label: '戻り値の型', description: el.returnType, edit: { ownerName, field: 'returnType' } });
-      nodes.push({
-        type: 'detail',
-        label: '戻り値の単位',
-        description: el.returnUnit || '(無次元)',
-        edit: { ownerName, field: 'returnUnit' }
-      });
+      if (INVERSE_TRIG_KINDS.includes(el.mathFunction)) {
+        // asin/acos/atan: 戻り値は角度（radian/degree選択式）
+        nodes.push({
+          type: 'detail',
+          label: '戻り値の角度単位',
+          description: el.angleUnit ?? 'radian',
+          edit: { ownerName, field: 'angleUnit' }
+        });
+      } else if (FORWARD_TRIG_KINDS.includes(el.mathFunction) || UNITLESS_KINDS.includes(el.mathFunction)) {
+        // sin/cos/tanの戻り値、sqrt/absの引数・戻り値: 無次元（単位指定不可）
+        nodes.push({ type: 'detail', label: '戻り値の単位', description: '(無次元)' });
+      } else {
+        nodes.push({
+          type: 'detail',
+          label: '戻り値の単位',
+          description: el.returnUnit || '(無次元)',
+          edit: { ownerName, field: 'returnUnit' }
+        });
+      }
       nodes.push({
         type: 'detail',
         label: '戻り値の倍率',

@@ -1,7 +1,6 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
 import { generateCode, type GenerateSuccess } from '../codegen/generate';
-import { evaluateFormulaWithOverrides } from '../eval/evaluate';
 import type { ElementsTreeProvider } from './elementsTreeProvider';
 
 function nonce(): string {
@@ -15,13 +14,26 @@ function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-function renderPreviewHtml(previewValue: number | undefined, previewError: string | undefined): string {
-  return previewValue !== undefined
-    ? `想定値による計算結果プレビュー: <code>${previewValue}</code>`
-    : `<span class="warn">計算結果プレビューを取得できませんでした: ${esc(previewError ?? '')}</span>`;
+function renderPreviewHtml(
+  previewValue: number | undefined,
+  previewError: string | undefined,
+  fixedPointRawValue: string | undefined,
+  fixedPointPreviewValue: number | undefined,
+  fixedPointPreviewError: string | undefined
+): string {
+  const specLine =
+    previewValue !== undefined
+      ? `仕様上の計算結果（実数）: <code>${previewValue}</code>`
+      : `<span class="warn">仕様上の計算結果を取得できませんでした: ${esc(previewError ?? '')}</span>`;
+  const fixedPointLine =
+    fixedPointRawValue !== undefined
+      ? `実行結果シミュレーション（変数に実際に格納される値）: <code>${fixedPointRawValue}</code>` +
+        (fixedPointPreviewValue !== undefined ? ` <span class="info">（実数換算: ${fixedPointPreviewValue}）</span>` : '')
+      : `<span class="warn">実行結果シミュレーションを取得できませんでした: ${esc(fixedPointPreviewError ?? '')}</span>`;
+  return `<div>${specLine}</div><div>${fixedPointLine}</div>`;
 }
 
-function renderHtml(webview: vscode.Webview, result: GenerateSuccess): string {
+function renderHtml(webview: vscode.Webview, expression: string, result: GenerateSuccess): string {
   const csp = webview.cspSource;
   const n = nonce();
   const typeDiff = result.typeDiff
@@ -34,6 +46,10 @@ function renderHtml(webview: vscode.Webview, result: GenerateSuccess): string {
     result.unproposedReferences.length > 0
       ? `<p class="warn">参照している式のうち、まだ提案されていないものがあります: <code>${result.unproposedReferences.map(esc).join(', ')}</code>。` +
         'スケール・型はその場で推定していますが、このコードが参照する変数として実際にコード上に存在させるには、それらの式についても別途「コードを提案」・挿入する必要があります（FR-19）。</p>'
+      : '';
+  const unitConversionNote =
+    result.unitConversionsInserted.length > 0
+      ? `<p class="info">単位変換を自動的に挿入しました:</p><ul>${result.unitConversionsInserted.map((n2) => `<li>${esc(n2)}</li>`).join('')}</ul>`
       : '';
 
   const inputRows = result.inputs
@@ -61,6 +77,18 @@ function renderHtml(webview: vscode.Webview, result: GenerateSuccess): string {
   }
   code { background: var(--vscode-textCodeBlock-background); padding: 2px 4px; }
   .warn { color: var(--vscode-editorWarning-foreground); }
+  .info { color: var(--vscode-descriptionForeground); margin-bottom: 2px; }
+  #titleRow { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  #titleRow h2 { margin: 0; }
+  #reload {
+    background: var(--vscode-button-secondaryBackground); color: var(--vscode-button-secondaryForeground);
+    border: none; border-radius: 2px; cursor: pointer; padding: 4px 10px; display: flex; align-items: center; gap: 4px;
+  }
+  #reload:disabled { opacity: 0.6; cursor: default; }
+  #expressionBox {
+    background: var(--vscode-textCodeBlock-background); padding: 6px 8px; border-radius: 3px;
+    font-family: var(--vscode-editor-font-family); white-space: pre-wrap; word-break: break-all;
+  }
   #actions { margin-top: 14px; display: flex; gap: 8px; }
   button {
     padding: 6px 14px; border: none; border-radius: 2px; cursor: pointer;
@@ -75,20 +103,28 @@ function renderHtml(webview: vscode.Webview, result: GenerateSuccess): string {
   .inputRow input { width: 110px; background: var(--vscode-input-background); color: var(--vscode-input-foreground); border: 1px solid var(--vscode-input-border, transparent); padding: 2px 4px; }
   .rangeHint { opacity: 0.65; font-size: 12px; }
   #previewArea { margin-top: 8px; }
+  #reloadStatus { font-size: 12px; opacity: 0.75; margin-top: 4px; }
 </style>
 </head>
 <body>
-  <h2>コード提案: ${esc(result.formulaName)}</h2>
+  <div id="titleRow">
+    <h2>コード提案: ${esc(result.formulaName)}</h2>
+    <button id="reload" title="登録内容の最新の状態で、提案コードを再生成します（下のコード欄の手動編集は破棄されます）">↻ 再読み込み</button>
+  </div>
+  <div id="reloadStatus"></div>
+  <label>使用式</label>
+  <div id="expressionBox">${esc(expression)}</div>
   <p>スケール: <code>${esc(result.resultScale)}</code> ／ 型: <code>${result.resultType}</code></p>
   ${typeDiff}
   ${zeroDivisionNote}
   ${unproposedNote}
+  ${unitConversionNote}
 
   <fieldset>
     <legend>パラメータを入力して計算結果を確認（登録内容は変更されません）</legend>
     ${inputRows || '<p>この式は他の値要素を参照していません。</p>'}
     <div id="previewActions"><button id="recompute">再計算</button></div>
-    <p id="previewArea">${renderPreviewHtml(result.previewValue, result.previewError)}</p>
+    <div id="previewArea">${renderPreviewHtml(result.previewValue, result.previewError, result.fixedPointRawValue, result.fixedPointPreviewValue, result.fixedPointPreviewError)}</div>
   </fieldset>
 
   <label>提案されたコード（挿入前に編集できます）</label>
@@ -109,6 +145,13 @@ function renderHtml(webview: vscode.Webview, result: GenerateSuccess): string {
     vscode.postMessage({ type: 'reject' });
   });
 
+  const reloadButton = document.getElementById('reload');
+  reloadButton.addEventListener('click', () => {
+    reloadButton.disabled = true;
+    document.getElementById('reloadStatus').textContent = '再読み込み中...';
+    vscode.postMessage({ type: 'reload' });
+  });
+
   const recomputeButton = document.getElementById('recompute');
   if (recomputeButton) {
     recomputeButton.addEventListener('click', () => {
@@ -122,15 +165,27 @@ function renderHtml(webview: vscode.Webview, result: GenerateSuccess): string {
     });
   }
 
+  function escHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
   window.addEventListener('message', (event) => {
     const msg = event.data;
     if (msg.type === 'previewUpdate') {
       const area = document.getElementById('previewArea');
-      if (msg.error) {
-        area.innerHTML = '<span class="warn">計算結果プレビューを取得できませんでした: ' + msg.error.replace(/</g, '&lt;') + '</span>';
-      } else {
-        area.innerHTML = '想定値による計算結果プレビュー: <code>' + msg.value + '</code>';
-      }
+      const specLine =
+        msg.previewValue !== undefined
+          ? '仕様上の計算結果（実数）: <code>' + msg.previewValue + '</code>'
+          : '<span class="warn">仕様上の計算結果を取得できませんでした: ' + escHtml(msg.previewError || '') + '</span>';
+      const fixedPointLine =
+        msg.fixedPointRawValue !== undefined
+          ? '実行結果シミュレーション（変数に実際に格納される値）: <code>' + msg.fixedPointRawValue + '</code>' +
+            (msg.fixedPointPreviewValue !== undefined ? ' <span class="info">（実数換算: ' + msg.fixedPointPreviewValue + '）</span>' : '')
+          : '<span class="warn">実行結果シミュレーションを取得できませんでした: ' + escHtml(msg.fixedPointPreviewError || '') + '</span>';
+      area.innerHTML = '<div>' + specLine + '</div><div>' + fixedPointLine + '</div>';
+    } else if (msg.type === 'reloadFailed') {
+      reloadButton.disabled = false;
+      document.getElementById('reloadStatus').textContent = '再読み込みに失敗しました: ' + msg.message;
     }
   });
 </script>
@@ -144,16 +199,18 @@ export function showSuggestionPanel(
   treeProvider: ElementsTreeProvider,
   formulaName: string
 ): void {
-  const result = generateCode(formulaName, model);
+  const result0 = generateCode(formulaName, model);
   // Webviewパネルにフォーカスが移ると vscode.window.activeTextEditor が一時的に
   // 取得できなくなる場合があるため、パネルを開く前の最後のテキストエディタも保持しておき、
   // 挿入時に activeTextEditor が取れない場合のフォールバックとして使う。
   const lastKnownEditor = vscode.window.activeTextEditor;
 
-  if (result.status === 'blocked') {
-    void vscode.window.showWarningMessage(`コード提案を保留しました（${formulaName}）: ${result.message}`);
+  if (result0.status === 'blocked') {
+    void vscode.window.showWarningMessage(`コード提案を保留しました（${formulaName}）: ${result0.message}`);
     return;
   }
+
+  let result = result0;
 
   // 生成に成功した時点で「提案済み」として記録する（FR-26）。ただし却下・未決のままパネルを
   // 閉じた場合は「未提案」に戻す（下のonDidDispose参照）。他の式からの参照(FR-19)が、
@@ -182,7 +239,13 @@ export function showSuggestionPanel(
     { enableScripts: true }
   );
   context.subscriptions.push(panel);
-  panel.webview.html = renderHtml(panel.webview, result);
+
+  const currentExpression = () => {
+    const el = model.get(formulaName);
+    return el && el.kind === 'formula' ? el.expression : '';
+  };
+
+  panel.webview.html = renderHtml(panel.webview, currentExpression(), result);
 
   panel.onDidDispose(() => revertProposalIfUndecided());
 
@@ -195,19 +258,46 @@ export function showSuggestionPanel(
         return;
       }
 
+      if (msg.type === 'reload') {
+        // 登録内容（値域・スケール・参照先の式等）が、パネルを開いた後に変更されている
+        // 可能性があるため、最新の状態で提案コードを再生成する（FR: 提案パネルの再読み込み）。
+        model.reload();
+        const fresh = generateCode(formulaName, model);
+        if (fresh.status === 'blocked') {
+          void panel.webview.postMessage({ type: 'reloadFailed', message: fresh.message });
+          return;
+        }
+        result = fresh;
+        model.setGenerationState(formulaName, {
+          status: 'proposed',
+          resultScale: result.resultScale,
+          resultType: result.resultType
+        });
+        treeProvider.refresh();
+        panel.webview.html = renderHtml(panel.webview, currentExpression(), result);
+        return;
+      }
+
       if (msg.type === 'recompute') {
         try {
-          const value = evaluateFormulaWithOverrides(formulaName, model, msg.values ?? {});
-          if (Number.isFinite(value)) {
-            void panel.webview.postMessage({ type: 'previewUpdate', value });
-          } else {
+          // 入力欄の値で仕様上の計算結果・固定小数点シミュレーションの両方を再計算する。
+          // 登録内容・生成されるコード（statement）自体はこの再計算では変更しない。
+          const recomputed = generateCode(formulaName, model, msg.values ?? {});
+          if (recomputed.status === 'ok') {
             void panel.webview.postMessage({
               type: 'previewUpdate',
-              error: `計算結果が数値になりません（${value}）。入力値が関数の定義域外である可能性があります。`
+              previewValue: recomputed.previewValue,
+              previewError: recomputed.previewError,
+              fixedPointRawValue: recomputed.fixedPointRawValue,
+              fixedPointPreviewValue: recomputed.fixedPointPreviewValue,
+              fixedPointPreviewError: recomputed.fixedPointPreviewError
             });
+          } else {
+            void panel.webview.postMessage({ type: 'previewUpdate', previewError: recomputed.message, fixedPointPreviewError: recomputed.message });
           }
         } catch (e) {
-          void panel.webview.postMessage({ type: 'previewUpdate', error: e instanceof Error ? e.message : String(e) });
+          const message = e instanceof Error ? e.message : String(e);
+          void panel.webview.postMessage({ type: 'previewUpdate', previewError: message, fixedPointPreviewError: message });
         }
         return;
       }

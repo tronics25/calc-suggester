@@ -266,11 +266,32 @@ export function registerCommands(
     }
   });
 
-  sub('calcSuggester.registerComponent', (arg?: unknown) => {
-    const uri = arg instanceof vscode.Uri ? arg : undefined;
-    if (!uri) {
-      void vscode.window.showErrorMessage('フォルダを右クリックして実行してください。');
+  sub('calcSuggester.clearBookmark', (arg?: unknown) => {
+    const node = asElementNode(arg);
+    if (!node || node.element.kind === 'unregistered' || !node.element.bookmark) {
+      void vscode.window.showInformationMessage('この要素にはブックマークが設定されていません。');
       return;
+    }
+    model.upsertElement({ ...node.element, bookmark: undefined });
+    treeProvider.refresh();
+    const editor = vscode.window.activeTextEditor;
+    if (editor) decorations.updateDecorations(editor);
+  });
+
+  sub('calcSuggester.registerComponent', async (arg?: unknown) => {
+    let uri = arg instanceof vscode.Uri ? arg : undefined;
+    if (!uri) {
+      // エクスプローラーでの右クリック以外（コマンドパレット、ウェルカム画面のリンク等）から
+      // 実行された場合は、フォルダ選択ダイアログにフォールバックする（単にエラーで終わらせない）。
+      const picked = await vscode.window.showOpenDialog({
+        canSelectFolders: true,
+        canSelectFiles: false,
+        canSelectMany: false,
+        defaultUri: vscode.Uri.file(model.getRootDir()),
+        title: 'コンポーネントとして登録するフォルダを選択'
+      });
+      uri = picked?.[0];
+      if (!uri) return; // キャンセル
     }
     registerComponentOnDisk(model.getRootDir(), uri.fsPath);
     model.reload();

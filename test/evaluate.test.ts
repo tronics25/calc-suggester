@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { evaluateFormula, evaluateFormulaWithOverrides, EvalError, type EvalLookup } from '../src/eval/evaluate';
+import { applyAngleAwareMathFunction, evaluateFormula, evaluateFormulaWithOverrides, evaluateExpr, EvalError, type EvalLookup } from '../src/eval/evaluate';
 import { effectiveAssumedValue } from '../src/model/types';
 import type { Element, ValueElement } from '../src/model/types';
+import { parseExpression } from '../src/parser/parser';
 
 describe('effectiveAssumedValue (assumedValue is optional, defaults to the range midpoint)', () => {
   it('returns the explicit assumed value when set', () => {
@@ -168,5 +169,60 @@ describe('evaluateFormula (chain evaluation, FR-08 / FR-19a)', () => {
       }
     };
     expect(() => evaluateFormula('a', lookup)).toThrow(EvalError);
+  });
+});
+
+describe('applyAngleAwareMathFunction (角度単位radian/degreeを考慮した三角関数計算)', () => {
+  it('sin/cos/tan: angleUnit未指定またはradianなら、引数をそのままラジアンとして扱う', () => {
+    expect(applyAngleAwareMathFunction('sin', Math.PI / 2)).toBeCloseTo(1, 10);
+    expect(applyAngleAwareMathFunction('sin', Math.PI / 2, 'radian')).toBeCloseTo(1, 10);
+  });
+
+  it('sin/cos/tan: angleUnitがdegreeの場合、引数を度からラジアンへ変換してから適用する', () => {
+    expect(applyAngleAwareMathFunction('sin', 90, 'degree')).toBeCloseTo(1, 10);
+    expect(applyAngleAwareMathFunction('cos', 180, 'degree')).toBeCloseTo(-1, 10);
+  });
+
+  it('asin/acos/atan: angleUnit未指定またはradianなら、戻り値をそのままラジアンとして返す', () => {
+    expect(applyAngleAwareMathFunction('asin', 1)).toBeCloseTo(Math.PI / 2, 10);
+    expect(applyAngleAwareMathFunction('atan', 1, 'radian')).toBeCloseTo(Math.PI / 4, 10);
+  });
+
+  it('asin/acos/atan: angleUnitがdegreeの場合、戻り値（ラジアン）を度へ変換して返す', () => {
+    expect(applyAngleAwareMathFunction('asin', 1, 'degree')).toBeCloseTo(90, 10);
+    expect(applyAngleAwareMathFunction('atan', 1, 'degree')).toBeCloseTo(45, 10);
+  });
+
+  it('sqrt/abs: angleUnitは無視され、通常どおり計算される', () => {
+    expect(applyAngleAwareMathFunction('sqrt', 16, 'degree')).toBe(4);
+    expect(applyAngleAwareMathFunction('abs', -5, 'degree')).toBe(5);
+  });
+});
+
+describe('evaluateExpr call — angleUnitが登録済み関数要素経由で正しく適用される', () => {
+  it('atan_degのように戻り値をdegreeとした関数を経由すると、度単位の値が返る', () => {
+    const elements: Record<string, Element> = {
+      atan_deg: {
+        kind: 'function',
+        name: 'atan_deg',
+        componentId: '',
+        mathFunction: 'atan',
+        argType: 'INT32',
+        argScale: 1,
+        argRange: { min: -1000, max: 1000 },
+        returnType: 'INT32',
+        returnScale: 1,
+        angleUnit: 'degree',
+        returnUnit: 'degree'
+      }
+    };
+    const lookup: EvalLookup = {
+      get: (n) => elements[n],
+      getExpression: () => {
+        throw new Error('not formula');
+      }
+    };
+    const ast = parseExpression('atan_deg(1)');
+    expect(evaluateExpr(ast, lookup)).toBeCloseTo(45, 10);
   });
 });

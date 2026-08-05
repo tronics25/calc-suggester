@@ -45,7 +45,10 @@ export const C_TYPE_NAMES: Record<DataType, string> = {
   UINT64: 'uint64_t'
 };
 
-/** ビット幅の昇順（同ビット幅では符号付きを先に）。型の拡大候補を探索する順序として使う。 */
+/**
+ * ビット幅の昇順（同ビット幅では符号付きを先に）。実際に表現できる数値範囲の大小関係と一致する、
+ * 「どちらがより広い型か」を判定するための唯一の基準（widerOf/isNarrowerで使用）。
+ */
 export const WIDENING_ORDER: DataType[] = [
   'INT8',
   'UINT8',
@@ -54,6 +57,25 @@ export const WIDENING_ORDER: DataType[] = [
   'INT32',
   'UINT32',
   'INT64',
+  'UINT64'
+];
+
+/**
+ * オーバーフロー回避のために自動的にデータ型を選定する際（pickMinimalType）の探索順序。
+ * WIDENING_ORDERとは異なり、まず符号付き型をビット幅の昇順で試し、
+ * それでも収まらない場合に限り符号なし型を試す。値域が符号なし型でしか収まらない場合であっても、
+ * 符号付きのより広い型（例：INT32のオーバーフローにはUINT32ではなくINT64）で回避できるなら
+ * そちらを優先することで、MISRA-C等が禁止する符号付き/符号なしの混在（Rule 10.x）を避ける。
+ * 符号付き最大のINT64でも収まらない場合にのみ、符号なし型（最終的にはUINT64）へフォールバックする。
+ */
+export const TYPE_SELECTION_PREFERENCE_ORDER: DataType[] = [
+  'INT8',
+  'INT16',
+  'INT32',
+  'INT64',
+  'UINT8',
+  'UINT16',
+  'UINT32',
   'UINT64'
 ];
 

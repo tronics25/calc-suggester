@@ -9,6 +9,7 @@ import { isNarrower, pickMinimalType, widerOf, type IntRange } from './typeSelec
 import { estimateFunctionOutputRange, inferRealRange } from './rangeInfer';
 import { selectFunction } from './functionSelect';
 import { generateTempName } from './emit';
+import { applyAngleAwareMathFunction } from '../eval/evaluate';
 
 export class PlanError extends Error {}
 
@@ -37,6 +38,19 @@ export interface PlanNode {
   isLiteral?: boolean;
   /** isLiteral=true の場合の整数値（キャスト時の再表示に使う） */
   literalValue?: bigint;
+  /**
+   * このノードが関数呼び出し（planCall）から生成された場合、実際に使用された関数要素。
+   * 別の関数の引数としてこのノードが使われる際、戻り値の単位(returnUnit)と
+   * 呼び出し先の引数の単位(argUnit)が食い違っていないかの自動単位変換判定に使う。
+   */
+  resolvedFunction?: FunctionElement;
+  /**
+   * `ctx.leafRealValue` が設定されている場合に、このノードが実行時に実際に保持する
+   * スケール済み整数値（＝生成コードをその通りに実行した場合の値）。除算の切り捨て等、
+   * 生成コードが実際に行う整数演算を模擬して計算する（想定値プレビューの固定小数点版）。
+   * 計算できない場合（該当する葉の値が無い、ゼロ除算等）は undefined のままにする。
+   */
+  value?: bigint;
 }
 
 export interface PlanContext {
@@ -57,6 +71,19 @@ export interface PlanContext {
   notYetProposedReferences: Set<string>;
   /** 生成コードで使うC言語の型名（既定はstdint.h名。プロジェクト設定で上書き可能。FR: 独自typedef対応） */
   typeNames: Record<DataType, string>;
+  /**
+   * ある関数の戻り値を別の関数の引数としてそのまま使う際、両者の単位(argUnit/returnUnit)が
+   * 食い違っていたために、登録済みのconvert関数を自動的に挟み込んだ場合の説明文（発生順）。
+   * generate.ts側でユーザーへの注意書きとして提示する。
+   */
+  unitConversionsInserted: string[];
+  /**
+   * 値要素の実数値（想定値、またはコード提案画面でのライブ入力による上書き値）を返す関数。
+   * 設定されている場合のみ、各PlanNodeの `value`（固定小数点シミュレーション値）を計算する。
+   * 未設定（undefined）の場合はシミュレーションを行わない（スケール・型の決定だけを行う既存の
+   * 呼び出し元との後方互換性のため）。
+   */
+  leafRealValue?: (name: string) => number | undefined;
 }
 
 function nextTempName(ctx: PlanContext): string {
@@ -80,13 +107,22 @@ function wrap(node: PlanNode): string {
  * 型が異なる場合にのみ明示キャストを付与する（FR-18b/c）。既に同じ型なら何もしない（FR-18d）。
  * 数値リテラル/定数は値が確定しているため、キャストではなく整数サフィックス(LL/ULL等)の
  * 変更だけで表現する（冗長なキャストを避け、慣用的なC言語表現にする）。
+ * キャスト自体は数値を変えない（ツールが選ぶ型は常に値域に収まることを保証しているため）ので、
+ * シミュレーション値(value)はそのまま引き継ぐ。
  */
 function castTo(node: PlanNode, type: DataType, ctx: PlanContext): PlanNode {
   if (node.type === type) return node;
   if (node.isLiteral && node.literalValue !== undefined) {
     return { ...node, type, code: `${node.literalValue}${literalSuffix(type)}` };
   }
-  return { scale: node.scale, realRange: node.realRange, type, code: `(${ctx.typeNames[type]})${wrap(node)}`, isAtom: true };
+  return {
+    scale: node.scale,
+    realRange: node.realRange,
+    type,
+    code: `(${ctx.typeNames[type]})${wrap(node)}`,
+    isAtom: true,
+    value: node.value
+  };
 }
 
 function scaledIntRange(realRange: Range, scale: Fraction): IntRange {
@@ -115,6 +151,8 @@ function divRange(a: Range, b: Range): Range {
 /**
  * ノードを目的のスケールへ変換する（FR-17a: 除算前の倍数乗算による調整の共通実装）。
  * 目的のスケールが既に一致する場合は演算を追加せず、値域に基づく最終的な型のみを確定する（FR-18e）。
+ * シミュレーション値(value)は、生成コードが実際に行う「* ratio.num」「/ ratio.den（切り捨て）」と
+ * 同じ演算をBigIntで再現して更新する（除算はC言語の整数除算と同じくゼロ方向への切り捨て）。
  */
 function rescale(node: PlanNode, targetScale: Fraction, ctx: PlanContext): PlanNode {
   if (node.scale.equals(targetScale)) {
@@ -136,7 +174,8 @@ function rescale(node: PlanNode, targetScale: Fraction, ctx: PlanContext): PlanN
       realRange: node.realRange,
       type: workingType,
       code: `${wrap(casted)} * ${ratio.num}${literalSuffix(workingType)}`,
-      isAtom: false
+      isAtom: false,
+      value: casted.value !== undefined ? casted.value * ratio.num : undefined
     };
   }
 
@@ -151,7 +190,9 @@ function rescale(node: PlanNode, targetScale: Fraction, ctx: PlanContext): PlanN
       realRange: node.realRange,
       type: workingType,
       code: `${wrap(casted)} / ${ratio.den}${literalSuffix(workingType)}`,
-      isAtom: false
+      isAtom: false,
+      // BigIntの / はC言語の整数除算と同じくゼロ方向へ切り捨てる
+      value: casted.value !== undefined ? casted.value / ratio.den : undefined
     };
     current = castTo(current, finalType, ctx);
   }
@@ -168,14 +209,28 @@ function planUnary(op: '-' | '+' | '~', child: PlanNode, ctx: PlanContext): Plan
     const type = pickTypeOrThrow(scaledIntRange(realRange, child.scale));
     const workingType = widerOf(child.type, type);
     const casted = castTo(child, workingType, ctx);
-    return { scale: child.scale, realRange, type: workingType, code: `-${wrap(casted)}`, isAtom: false };
+    return {
+      scale: child.scale,
+      realRange,
+      type: workingType,
+      code: `-${wrap(casted)}`,
+      isAtom: false,
+      value: casted.value !== undefined ? -casted.value : undefined
+    };
   }
   // '~' (ビット反転): 無次元整数を前提とした簡易対応
   const realRange: Range = { min: -child.realRange.max - 1, max: -child.realRange.min - 1 };
   const type = pickTypeOrThrow(scaledIntRange(realRange, child.scale));
   const workingType = widerOf(child.type, type);
   const casted = castTo(child, workingType, ctx);
-  return { scale: child.scale, realRange, type: workingType, code: `~${wrap(casted)}`, isAtom: false };
+  return {
+    scale: child.scale,
+    realRange,
+    type: workingType,
+    code: `~${wrap(casted)}`,
+    isAtom: false,
+    value: casted.value !== undefined ? ~casted.value : undefined
+  };
 }
 
 function planAddSub(op: '+' | '-', l: PlanNode, r: PlanNode, ctx: PlanContext): PlanNode {
@@ -192,7 +247,9 @@ function planAddSub(op: '+' | '-', l: PlanNode, r: PlanNode, ctx: PlanContext): 
   const workingType = widerOf(widerOf(lAdj.type, rAdj.type), resultType);
   const lCast = castTo(lAdj, workingType, ctx);
   const rCast = castTo(rAdj, workingType, ctx);
-  return { scale: common, realRange, type: workingType, code: `${wrap(lCast)} ${op} ${wrap(rCast)}`, isAtom: false };
+  const value =
+    lCast.value !== undefined && rCast.value !== undefined ? (op === '+' ? lCast.value + rCast.value : lCast.value - rCast.value) : undefined;
+  return { scale: common, realRange, type: workingType, code: `${wrap(lCast)} ${op} ${wrap(rCast)}`, isAtom: false, value };
 }
 
 /** 乗算: 自然スケール(Sa*Sb)が目的スケールを超える場合のみ、超過分を除算で削り込む（FR-17a）。 */
@@ -205,7 +262,15 @@ function planMul(l: PlanNode, r: PlanNode, ctx: PlanContext): PlanNode {
   const workingType = widerOf(widerOf(l.type, r.type), rawType);
   const lCast = castTo(l, workingType, ctx);
   const rCast = castTo(r, workingType, ctx);
-  const raw: PlanNode = { scale: naturalScale, realRange, type: workingType, code: `${wrap(lCast)} * ${wrap(rCast)}`, isAtom: false };
+  const rawValue = lCast.value !== undefined && rCast.value !== undefined ? lCast.value * rCast.value : undefined;
+  const raw: PlanNode = {
+    scale: naturalScale,
+    realRange,
+    type: workingType,
+    code: `${wrap(lCast)} * ${wrap(rCast)}`,
+    isAtom: false,
+    value: rawValue
+  };
   return rescale(raw, targetScale, ctx);
 }
 
@@ -223,7 +288,18 @@ function planDiv(l: PlanNode, r: PlanNode, ctx: PlanContext): PlanNode {
   const lCast = castTo(lAdjusted, workingType, ctx);
   const rCast = castTo(r, workingType, ctx);
   // preDivScale/r.scale は構成上 targetScale に厳密に一致する
-  const raw: PlanNode = { scale: targetScale, realRange, type: workingType, code: `${wrap(lCast)} / ${wrap(rCast)}`, isAtom: false };
+  // シミュレーション値: 分母が実際に0の場合はBigIntの除算がエラーになるため、その場合は
+  // undefined にしておく（後段のゼロ除算ガード判定で、ガードのフォールバック値0に置き換える）。
+  const rawValue =
+    lCast.value !== undefined && rCast.value !== undefined ? (rCast.value !== 0n ? lCast.value / rCast.value : undefined) : undefined;
+  const raw: PlanNode = {
+    scale: targetScale,
+    realRange,
+    type: workingType,
+    code: `${wrap(lCast)} / ${wrap(rCast)}`,
+    isAtom: false,
+    value: rawValue
+  };
   const result = rescale(raw, targetScale, ctx);
 
   // 分母の値域に0が含まれうる場合、C言語のゼロ除算は未定義動作となるため、
@@ -237,7 +313,9 @@ function planDiv(l: PlanNode, r: PlanNode, ctx: PlanContext): PlanNode {
       conditionOperandCode: wrap(rCast),
       safeExprCode: result.code
     });
-    return { scale: result.scale, realRange: result.realRange, type: result.type, code: tempName, isAtom: true };
+    // シミュレーション上も、実際の分母の値に応じてif/elseのどちらが実行されるかを再現する。
+    const guardedValue = rCast.value !== undefined ? (rCast.value === 0n ? 0n : result.value) : undefined;
+    return { scale: result.scale, realRange: result.realRange, type: result.type, code: tempName, isAtom: true, value: guardedValue };
   }
 
   return result;
@@ -276,7 +354,90 @@ function planBitwiseOrMod(op: '%' | '&' | '|' | '<<' | '>>', l: PlanNode, r: Pla
   const workingType = widerOf(widerOf(l.type, r.type), resultType);
   const lCast = castTo(l, workingType, ctx);
   const rCast = castTo(r, workingType, ctx);
-  return { scale, realRange, type: workingType, code: `${wrap(lCast)} ${op} ${wrap(rCast)}`, isAtom: false };
+  let value: bigint | undefined;
+  if (lCast.value !== undefined && rCast.value !== undefined) {
+    try {
+      switch (op) {
+        case '%':
+          value = rCast.value !== 0n ? lCast.value % rCast.value : undefined;
+          break;
+        case '&':
+          value = lCast.value & rCast.value;
+          break;
+        case '|':
+          value = lCast.value | rCast.value;
+          break;
+        case '<<':
+          value = rCast.value >= 0n ? lCast.value << rCast.value : undefined;
+          break;
+        case '>>':
+          value = rCast.value >= 0n ? lCast.value >> rCast.value : undefined;
+          break;
+      }
+    } catch {
+      // 想定外に大きなシフト量等でBigIntが例外を投げた場合も、シミュレーションだけを諦める
+      // （コード生成自体は影響を受けない）。
+      value = undefined;
+    }
+  }
+  return { scale, realRange, type: workingType, code: `${wrap(lCast)} ${op} ${wrap(rCast)}`, isAtom: false, value };
+}
+
+/** 関数要素をノードへ適用する（スケール調整・キャスト・呼び出しコードの構成をまとめた共通処理）。 */
+function applyFunctionToNode(fn: FunctionElement, node: PlanNode, ctx: PlanContext): PlanNode {
+  const requiredScale = Fraction.fromReal(fn.argScale);
+  const rescaledArg = rescale(node, requiredScale, ctx);
+  const castArg = castTo(rescaledArg, fn.argType, ctx);
+  const outputRealRange = estimateFunctionOutputRange(fn.mathFunction, node.realRange, fn.conversionFactor, fn.angleUnit);
+
+  // シミュレーション値: 関数自体（sin/sqrt等のテーブル実装、あるいは単位変換）は整数演算だけでは
+  // 再現できないため、実数へ戻して数学関数を適用し、戻り値のスケールで再度量子化する
+  // （四捨五入。実際のハードウェア実装が入力をどう整数へ格納したかに最も近い近似）。
+  // 三角関数でangleUnitが'degree'の場合は、内部でラジアンとの変換を行った上で適用する。
+  let value: bigint | undefined;
+  if (castArg.value !== undefined) {
+    const argScaleNumber = requiredScale.toNumber();
+    const realArg = Number(castArg.value) / argScaleNumber;
+    const realResult =
+      fn.mathFunction === 'convert' ? realArg * (fn.conversionFactor ?? 1) : applyAngleAwareMathFunction(fn.mathFunction, realArg, fn.angleUnit);
+    if (Number.isFinite(realResult)) {
+      value = BigInt(Math.round(realResult * fn.returnScale));
+    }
+  }
+
+  return {
+    scale: Fraction.fromReal(fn.returnScale),
+    realRange: outputRealRange,
+    type: fn.returnType,
+    code: `${fn.name}(${wrap(castArg)})`,
+    isAtom: true,
+    resolvedFunction: fn,
+    value
+  };
+}
+
+/**
+ * ある関数の引数が、別の関数の呼び出し結果をそのまま使っている場合、その引数を要求する単位と
+ * 参照元の関数の戻り値の単位が食い違っていないかを確認する。食い違っており、かつ両者を橋渡しする
+ * 登録済みのconvert関数（argUnit/returnUnitが一致するもの）が見つかれば、それを自動的に挟み込む
+ * （例: atan(x)がdegreeを返し、sinがradianの引数を要求する場合、convert関数を自動的に挿入する）。
+ * 適合するconvert関数が見つからない場合は何もしない（エラーにはせず、既存の型不一致と同様に
+ * そのまま計画を続行する。関数選定自体は単位を判定基準にしていないため）。
+ */
+function maybeBridgeUnitMismatch(argNode: PlanNode, outerFn: FunctionElement, ctx: PlanContext): PlanNode {
+  const innerFn = argNode.resolvedFunction;
+  if (!innerFn || !innerFn.returnUnit || !outerFn.argUnit) return argNode;
+  if (innerFn.returnUnit === outerFn.argUnit) return argNode;
+
+  const convertFn = ctx.functionElements.find(
+    (f) => f.mathFunction === 'convert' && f.argUnit === innerFn.returnUnit && f.returnUnit === outerFn.argUnit
+  );
+  if (!convertFn) return argNode;
+
+  ctx.unitConversionsInserted.push(
+    `${innerFn.name}の戻り値（単位: ${innerFn.returnUnit}）を、${outerFn.name}の引数（単位: ${outerFn.argUnit}）に合わせて ${convertFn.name} で自動的に単位変換しました。`
+  );
+  return applyFunctionToNode(convertFn, argNode, ctx);
 }
 
 function planCall(expr: Expr & { type: 'call' }, ctx: PlanContext): PlanNode {
@@ -304,28 +465,23 @@ function planCall(expr: Expr & { type: 'call' }, ctx: PlanContext): PlanNode {
     }
     fn = selection.element;
   }
-  const requiredScale = Fraction.fromReal(fn.argScale);
-  const rescaledArg = rescale(argNode, requiredScale, ctx);
-  const castArg = castTo(rescaledArg, fn.argType, ctx);
-  const outputRealRange = estimateFunctionOutputRange(fn.mathFunction, argRealRange, fn.conversionFactor);
 
-  return {
-    scale: Fraction.fromReal(fn.returnScale),
-    realRange: outputRealRange,
-    type: fn.returnType,
-    code: `${fn.name}(${wrap(castArg)})`,
-    isAtom: true
-  };
+  // 引数が別の関数呼び出しの結果であり、その戻り値の単位がこの関数の引数の単位と食い違う場合、
+  // 登録済みのconvert関数を自動的に挟み込む（関数の戻り値を別の関数の引数として使う場合のみ対象）。
+  const bridgedArg = maybeBridgeUnitMismatch(argNode, fn, ctx);
+
+  return applyFunctionToNode(fn, bridgedArg, ctx);
 }
 
 /**
- * まだ「提案」されていない式要素が参照された場合に、その場でスケール・型だけを推定する
- * （FR-19: 参照先の式のコードは生成しない。要素名をそのまま変数として使うだけなので、
- * 実際に必要なのはその変数が最終的にどのスケール・型を持つことになるかだけである）。
- * 参照先の式自体に問題（未登録要素・関数選定不可・オーバーフロー等）があれば、通常どおり
- * PlanError が送出され、それは参照元の式の生成エラーとしてそのまま伝播する。
+ * 式要素（参照先）を、その式自身の目的スケールへ計画する。参照元の式からは、この結果の
+ * scale/type/valueだけを使う（コード自体は生成しない。要素名をそのまま変数として読み込む想定。FR-19）。
+ * 既に「提案・挿入」済み（generationStateあり）の場合は、そのスケール・型を信頼する
+ * （実際に生成済みのコードと食い違わないようにするため）。未提案の場合は要求精度から
+ * その場で推定する。value（固定小数点シミュレーション値）は、いずれの場合も参照先の式を
+ * 実際にもう一段計画してその場で計算する（参照先のコード自体は再生成しないが、値の計算だけは行う）。
  */
-function planReferencedFormulaScale(formulaEl: FormulaElement, ctx: PlanContext): { scale: Fraction; type: DataType } {
+function planReferencedFormula(formulaEl: FormulaElement, ctx: PlanContext): { scale: Fraction; type: DataType; value?: bigint } {
   if (ctx.planningStack.has(formulaEl.name)) {
     throw new PlanError(`式が循環参照しています: ${[...ctx.planningStack, formulaEl.name].join(' -> ')}`);
   }
@@ -337,13 +493,18 @@ function planReferencedFormulaScale(formulaEl: FormulaElement, ctx: PlanContext)
     throw new PlanError(`参照している式 '${formulaEl.name}' の計算式に構文エラーがあります: ${e instanceof Error ? e.message : String(e)}`);
   }
 
+  const state = ctx.getGenerationState(formulaEl.name);
+  const targetScale = state
+    ? Fraction.parse(state.resultScale)
+    : Fraction.of(10n ** BigInt(Math.max(0, formulaEl.requiredPrecision)));
+
   const childCtx: PlanContext = {
     lookup: ctx.lookup,
     getGenerationState: ctx.getGenerationState,
     functionElements: ctx.functionElements,
-    formulaTargetScale: Fraction.of(10n ** BigInt(Math.max(0, formulaEl.requiredPrecision))),
+    formulaTargetScale: targetScale,
     formulaExprCache: ctx.formulaExprCache,
-    // この場では参照先の式の実際のコードは生成しない（スケール・型だけを知りたい）ため、
+    // この場では参照先の式の実際のコードは生成しない（スケール・型・値だけを知りたい）ため、
     // ゼロ除算ガード・中間変数名は使い捨てにする（親の生成結果には影響させない）。
     zeroDivisionGuards: [],
     usedNames: new Set(ctx.usedNames),
@@ -351,14 +512,24 @@ function planReferencedFormulaScale(formulaEl: FormulaElement, ctx: PlanContext)
     planningStack: new Set([...ctx.planningStack, formulaEl.name]),
     // 孫参照（さらにその先の未提案の式）の警告も、同じ集合にまとめて伝播させる
     notYetProposedReferences: ctx.notYetProposedReferences,
-    typeNames: ctx.typeNames
+    typeNames: ctx.typeNames,
+    unitConversionsInserted: [],
+    leafRealValue: ctx.leafRealValue
   };
 
   const rootNatural = planNode(ast, childCtx);
-  const rootAtTarget = rescale(rootNatural, childCtx.formulaTargetScale, childCtx);
-  const minimalType = rootAtTarget.type;
-  const finalType = isNarrower(formulaEl.preferredDataType, minimalType) ? minimalType : formulaEl.preferredDataType;
-  return { scale: childCtx.formulaTargetScale, type: finalType };
+  const rootAtTarget = rescale(rootNatural, targetScale, childCtx);
+
+  let finalType: DataType;
+  if (state) {
+    // 既に生成・挿入済みのコードが実際に使っている型をそのまま信頼する
+    finalType = state.resultType;
+  } else {
+    const minimalType = rootAtTarget.type;
+    finalType = isNarrower(formulaEl.preferredDataType, minimalType) ? minimalType : formulaEl.preferredDataType;
+  }
+  const finalNode = castTo(rootAtTarget, finalType, childCtx);
+  return { scale: targetScale, type: finalType, value: finalNode.value };
 }
 
 export function planNode(expr: Expr, ctx: PlanContext): PlanNode {
@@ -368,6 +539,7 @@ export function planNode(expr: Expr, ctx: PlanContext): PlanNode {
       // 数値リテラル・定数(PI等)は「実数値 = 整数値 / スケール」の関係になるよう、
       // スケールを分数の分母(den)、整数値を分子(num)として表現する
       // （frac自体(num/den)は実数値そのものにすぎず、スケールではない点に注意）。
+      // リテラルは常に厳密な整数値が確定しているため、シミュレーション値もそのまま使える。
       const value = expr.type === 'const' ? Math.PI : expr.value;
       const frac = Fraction.fromReal(value);
       const scale = Fraction.of(frac.den);
@@ -379,7 +551,8 @@ export function planNode(expr: Expr, ctx: PlanContext): PlanNode {
         code: `${frac.num}${literalSuffix(type)}`,
         isAtom: true,
         isLiteral: true,
-        literalValue: frac.num
+        literalValue: frac.num,
+        value: frac.num
       };
     }
     case 'ident': {
@@ -387,20 +560,20 @@ export function planNode(expr: Expr, ctx: PlanContext): PlanNode {
       if (!el) throw new PlanError(`未登録の識別子です: ${expr.name}`);
       if (el.kind === 'value') {
         const scale = Fraction.fromReal(el.scale);
-        return { scale, realRange: { ...el.range }, type: el.dataType, code: expr.name, isAtom: true };
+        const realValue = ctx.leafRealValue?.(expr.name);
+        const value = realValue !== undefined ? BigInt(Math.round(realValue * el.scale)) : undefined;
+        return { scale, realRange: { ...el.range }, type: el.dataType, code: expr.name, isAtom: true, value };
       }
       if (el.kind === 'formula') {
         const realRange = inferRealRange(expr, ctx.lookup, ctx.formulaExprCache);
         const state = ctx.getGenerationState(el.name);
-        if (state) {
-          // 既に提案・挿入済みなら、実際のコードと食い違わないようそのスケール・型を信頼する
-          return { scale: Fraction.parse(state.resultScale), realRange, type: state.resultType, code: expr.name, isAtom: true };
+        if (!state) {
+          // まだ提案されていない場合でも生成をブロックせず、その場でスケール・型を推定する。
+          // ただし参照先の式自体にエラーがあれば、それはそのまま参照元のエラーとして伝播する。
+          ctx.notYetProposedReferences.add(el.name);
         }
-        // まだ提案されていない場合でも生成をブロックせず、その場でスケール・型を推定する。
-        // ただし参照先の式自体にエラーがあれば、それはそのまま参照元のエラーとして伝播する。
-        ctx.notYetProposedReferences.add(el.name);
-        const { scale, type } = planReferencedFormulaScale(el, ctx);
-        return { scale, realRange, type, code: expr.name, isAtom: true };
+        const { scale, type, value } = planReferencedFormula(el, ctx);
+        return { scale, realRange, type, code: expr.name, isAtom: true, value };
       }
       throw new PlanError(`'${expr.name}' は関数要素のため値として参照できません`);
     }

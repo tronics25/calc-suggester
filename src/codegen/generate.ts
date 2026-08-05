@@ -7,7 +7,7 @@ import type { DataType } from '../model/dataTypes';
 import { C_TYPE_NAMES } from '../model/dataTypes';
 import { Fraction } from './fraction';
 import { PlanError, planFormula, type PlanContext } from './scalePlan';
-import { EvalError, evaluateFormula } from '../eval/evaluate';
+import { EvalError, evaluateFormulaWithOverrides } from '../eval/evaluate';
 import { collectLeafValueNames } from '../eval/collectInputs';
 
 /** generateCode が要求する最小限のプロジェクトモデル操作の集合（ProjectModel はこれを満たす）。 */
@@ -40,8 +40,22 @@ export interface GenerateSuccess {
   /** シリアライズされたスケール（分数"分子/分母"）。生成状態(FormulaGenerationState)として保存する想定 */
   resultScale: string;
   typeDiff?: { preferred: DataType; actual: DataType };
+  /** 仕様上の（実数ベースの）計算結果。固定小数点演算による丸め・切り捨ての影響を受けない参考値。 */
   previewValue?: number;
   previewError?: string;
+  /**
+   * 提案コードを実行した場合に、生成される変数（例: hello）へ実際に格納される整数値
+   * （スケール済みの生の値。C言語の変数がそのまま保持する値と一致する）。桁あふれを避けるため
+   * 文字列で表現する。ゼロ除算やシミュレーション不能な入力の場合は undefined になり、
+   * その理由は fixedPointPreviewError に入る。
+   */
+  fixedPointRawValue?: string;
+  /**
+   * fixedPointRawValue を resultScale で実数へ換算した値（参考情報）。仕様上の計算結果
+   * （previewValue）との差が、固定小数点化（スケール量子化・整数除算の切り捨て等）による誤差にあたる。
+   */
+  fixedPointPreviewValue?: number;
+  fixedPointPreviewError?: string;
   /** ゼロ除算の可能性がある除算をif/elseで分岐したコードとして提案した場合 true。要フォールバック値の見直し。 */
   hasZeroDivisionGuard: boolean;
   /** この式が最終的に依存している末端の値要素一覧（コード提案画面でのライブ入力用）。 */
@@ -52,6 +66,11 @@ export interface GenerateSuccess {
    * 実際には存在しないままになる点に注意が必要。
    */
   unproposedReferences: string[];
+  /**
+   * ある関数の戻り値を別の関数の引数としてそのまま使う際、両者の単位が食い違っていたため
+   * 登録済みのconvert関数を自動的に挟み込んだ場合の説明文（発生順）。
+   */
+  unitConversionsInserted: string[];
 }
 
 export interface GenerateBlocked {
@@ -73,8 +92,12 @@ export type GenerateResult = GenerateSuccess | GenerateBlocked;
  * `unproposedReferences` として警告的に返す（FR-19の「警告し、促す」という文言に沿った運用）。
  * ただし参照先の式自体にエラー（未登録要素・関数選定不可・オーバーフロー等）があれば、
  * それはそのままこの式の生成エラーとして伝播する。
+ *
+ * `overrides` を指定すると、その値要素については登録済みの想定値の代わりにその値を使って
+ * プレビュー（previewValue・fixedPointPreviewValue）を計算する（コード提案画面でのライブ入力用）。
+ * 登録内容自体・生成されるコード（statement）はoverridesの影響を受けない。
  */
-export function generateCode(formulaName: string, model: GenerateModel): GenerateResult {
+export function generateCode(formulaName: string, model: GenerateModel, overrides: Readonly<Record<string, number>> = {}): GenerateResult {
   const el = model.get(formulaName);
   if (!el || el.kind !== 'formula') {
     return { status: 'blocked', formulaName, reason: 'not-a-formula', message: `${formulaName} は式要素ではありません` };
@@ -130,6 +153,12 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
     .filter((e): e is FunctionElement => e.kind === 'function' && isReferenceVisible(formula.blockName, e));
   const formulaTargetScale = Fraction.of(10n ** BigInt(Math.max(0, formula.requiredPrecision)));
   const typeNames = resolveTypeNames(model.getSettings());
+  // 値要素の実数値（固定小数点シミュレーション用）: overridesにあればそれを、無ければ登録済みの想定値を使う。
+  const leafRealValue = (name: string): number | undefined => {
+    const referenced = model.get(name);
+    if (!referenced || referenced.kind !== 'value') return undefined;
+    return Object.prototype.hasOwnProperty.call(overrides, name) ? overrides[name] : effectiveAssumedValue(referenced);
+  };
   const ctx: PlanContext = {
     lookup: model,
     getGenerationState: (name) => {
@@ -144,7 +173,9 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
     nextTempIndex: 1,
     planningStack: new Set([formulaName]),
     notYetProposedReferences: new Set(),
-    typeNames
+    typeNames,
+    unitConversionsInserted: [],
+    leafRealValue
   };
 
   let planResult;
@@ -176,7 +207,7 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
   let previewValue: number | undefined;
   let previewError: string | undefined;
   try {
-    const evaluated = evaluateFormula(formulaName, model);
+    const evaluated = evaluateFormulaWithOverrides(formulaName, model, overrides);
     if (Number.isFinite(evaluated)) {
       previewValue = evaluated;
     } else {
@@ -185,6 +216,23 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
     }
   } catch (e) {
     previewError = e instanceof EvalError ? e.message : String(e);
+  }
+
+  // 固定小数点シミュレーション: node.value が、生成コードを実際に実行した場合に変数へ
+  // 格納される生の整数値（除算の切り捨て・ゼロ除算ガードのフォールバック等を反映済み）。
+  // int64_t等ではNumberの安全な範囲を超えうるため、桁落ちしないよう文字列で保持する。
+  // 参考として、それをresultScaleで実数へ換算した値も別途計算する。
+  let fixedPointRawValue: string | undefined;
+  let fixedPointPreviewValue: number | undefined;
+  let fixedPointPreviewError: string | undefined;
+  if (node.value !== undefined) {
+    fixedPointRawValue = node.value.toString();
+    const asReal = Number(node.value) / node.scale.toNumber();
+    if (Number.isFinite(asReal)) {
+      fixedPointPreviewValue = asReal;
+    }
+  } else {
+    fixedPointPreviewError = previewError ?? '固定小数点シミュレーションを計算できませんでした（ゼロ除算等の可能性があります）。';
   }
 
   const inputs: PreviewInput[] = [...collectLeafValueNames(formulaName, model)].map((name) => {
@@ -204,9 +252,13 @@ export function generateCode(formulaName: string, model: GenerateModel): Generat
     resultScale: node.scale.toString(),
     typeDiff,
     previewValue,
+    fixedPointRawValue,
+    fixedPointPreviewValue,
+    fixedPointPreviewError,
     inputs,
     previewError,
     hasZeroDivisionGuard: ctx.zeroDivisionGuards.length > 0,
-    unproposedReferences: [...ctx.notYetProposedReferences]
+    unproposedReferences: [...ctx.notYetProposedReferences],
+    unitConversionsInserted: ctx.unitConversionsInserted
   };
 }

@@ -114,4 +114,35 @@ describe('validateElement (FR-02a and basic range sanity)', () => {
   it('accepts an element with no blockName at all (component root, visibility irrelevant)', () => {
     expect(validateElement(value({}))).toBeUndefined();
   });
+
+  it('rejects a value element whose scaled range overflows its declared data type', () => {
+    // INT8 の表現範囲は [-128, 127]。値域を100倍すると [0, 10000] となり、大幅に超過する
+    const message = validateElement(value({ range: { min: 0, max: 100 }, scale: 100, dataType: 'INT8', assumedValue: 10 }));
+    expect(message).toMatch(/INT8/);
+    expect(message).toMatch(/表現範囲/);
+  });
+
+  it('accepts a value element whose scaled range exactly fits the boundary of its data type', () => {
+    // INT8 の表現範囲は [-128, 127]。スケール1で値域をちょうどその境界に合わせる
+    expect(validateElement(value({ range: { min: -128, max: 127 }, scale: 1, dataType: 'INT8', assumedValue: 0 }))).toBeUndefined();
+  });
+
+  it('rejects a value element that overflows its data type by just one at the boundary', () => {
+    const message = validateElement(value({ range: { min: -128, max: 128 }, scale: 1, dataType: 'INT8', assumedValue: 0 }));
+    expect(message).toMatch(/INT8/);
+  });
+
+  it('accepts a value element whose scaled range fits comfortably within a wider data type', () => {
+    expect(validateElement(value({ range: { min: 0, max: 100 }, scale: 100, dataType: 'INT32', assumedValue: 10 }))).toBeUndefined();
+  });
+
+  it('rejects a function element whose scaled argument range overflows its declared argument type', () => {
+    const message = validateElement(fn({ argRange: { min: 0, max: 1000 }, argScale: 1000000, argType: 'INT16' }));
+    expect(message).toMatch(/INT16/);
+    expect(message).toMatch(/引数/);
+  });
+
+  it('accepts a function element whose scaled argument range fits its declared argument type', () => {
+    expect(validateElement(fn({ argRange: { min: 0, max: 1000 }, argScale: 1, argType: 'INT16' }))).toBeUndefined();
+  });
 });

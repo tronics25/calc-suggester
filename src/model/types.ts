@@ -24,6 +24,27 @@ export const MATH_FUNCTION_ALIASES: Record<string, MathFunctionKind> = {
   abs: 'abs'
 };
 
+/** sin, cos, tan の「引数」、asin, acos, atan の「戻り値」にあたる角度の単位。 */
+export type AngleUnit = 'radian' | 'degree';
+
+/** 順方向の三角関数（角度を引数に取り、無次元の比を返す）。 */
+export const FORWARD_TRIG_KINDS: readonly MathFunctionKind[] = ['sin', 'cos', 'tan'];
+/** 逆三角関数（無次元の比を引数に取り、角度を返す）。 */
+export const INVERSE_TRIG_KINDS: readonly MathFunctionKind[] = ['asin', 'acos', 'atan'];
+
+/** 指定した数学関数種別が、角度の単位（radian/degree）を選択する対象かどうか。 */
+export function isTrigKind(kind: MathFunctionKind): boolean {
+  return FORWARD_TRIG_KINDS.includes(kind) || INVERSE_TRIG_KINDS.includes(kind);
+}
+
+/**
+ * 単位を持たない（引数・戻り値のどちらも常に無次元として扱う）数学関数種別。
+ * 単位（argUnit/returnUnit）は計算処理そのものには影響せず、表示および単位の自動橋渡し
+ * （FR-16a）でのマッチングにのみ使われる情報だが、sqrt/absは入出力の物理量が常に一致する
+ * （absは符号を外すだけ、sqrtは実用上ほぼ無次元の値に対して使われる）ため、単位欄自体を持たない。
+ */
+export const UNITLESS_KINDS: readonly MathFunctionKind[] = ['sqrt', 'abs'];
+
 export interface Range {
   min: number;
   max: number;
@@ -135,6 +156,15 @@ export interface FunctionElement extends ElementBase {
    * （例: degree→radianなら Math.PI / 180）。convert以外では未使用。
    */
   conversionFactor?: number;
+  /**
+   * mathFunction が三角関数（sin/cos/tan/asin/acos/atan）の場合の、角度側の単位。
+   * sin/cos/tanでは引数の、asin/acos/atanでは戻り値の単位を表す（もう片方は無次元のため
+   * 単位を持たない）。プレビュー・固定小数点シミュレーションの計算で、'degree'の場合は
+   * 内部でラジアンとの変換を行った上でMath.sin等（常にラジアン前提）を適用する。
+   * argUnit/returnUnitの該当する側にも、同じ文字列('degree'/'radian')が併せて設定される
+   * （表示・convert関数の自動選定でのマッチングのため）。
+   */
+  angleUnit?: AngleUnit;
 }
 
 export type Element = ValueElement | FormulaElement | FunctionElement;

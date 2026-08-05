@@ -1,4 +1,30 @@
 import type { Element } from './types';
+import { dataTypeRange, type DataType } from './dataTypes';
+
+/**
+ * 値域にスケール係数を適用した結果（実際にC言語の変数へ格納される整数の範囲）が、
+ * 指定したデータ型の表現範囲に収まっているかを確認する。収まらない場合はエラーメッセージを返す。
+ * FR-18のオーバーフロー回避は式のコード生成時に自動で行われるが、値・関数要素そのものの登録内容
+ * （値域・スケール係数・データ型の組み合わせ）が最初から矛盾していないかは、登録時点で検出する。
+ */
+function checkScaledRangeFitsType(
+  range: { min: number; max: number },
+  scale: number,
+  dataType: DataType,
+  label: string
+): string | undefined {
+  const scaledMin = BigInt(Math.floor(range.min * scale));
+  const scaledMax = BigInt(Math.ceil(range.max * scale));
+  const typeRange = dataTypeRange(dataType);
+  if (scaledMin < typeRange.min || scaledMax > typeRange.max) {
+    return (
+      `${label}の値域 [${range.min}, ${range.max}] にスケール係数 ${scale} を適用すると ` +
+      `[${scaledMin}, ${scaledMax}] となり、データ型 ${dataType} の表現範囲 [${typeRange.min}, ${typeRange.max}] を超えています。` +
+      '値域・スケール係数・データ型のいずれかを見直してください。'
+    );
+  }
+  return undefined;
+}
 
 const C_KEYWORDS = new Set([
   'auto', 'break', 'case', 'char', 'const', 'continue', 'default', 'do', 'double', 'else', 'enum',
@@ -95,6 +121,8 @@ export function validateElement(element: Element): string | undefined {
     if (element.scale <= 0) {
       return `スケール係数は正の数にしてください（現在: ${element.scale}）。0や負の値は固定小数点表現として使用できません。`;
     }
+    const rangeTypeError = checkScaledRangeFitsType(element.range, element.scale, element.dataType, '値');
+    if (rangeTypeError) return rangeTypeError;
   }
   if (element.kind === 'formula') {
     if (element.requiredPrecision < 0) {
@@ -111,6 +139,8 @@ export function validateElement(element: Element): string | undefined {
     if (element.returnScale <= 0) {
       return `戻り値の倍率は正の数にしてください（現在: ${element.returnScale}）。`;
     }
+    const argRangeTypeError = checkScaledRangeFitsType(element.argRange, element.argScale, element.argType, '引数');
+    if (argRangeTypeError) return argRangeTypeError;
   }
   return undefined;
 }
