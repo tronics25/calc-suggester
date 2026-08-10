@@ -97,7 +97,7 @@ describe('generateCode — FR-17a worked examples from the spec', () => {
     const result = generateCode('result', model);
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
-    expect(result.statement).toBe('int32_t result = (o_BmUp * x) / 10;');
+    expect(result.statement).toBe('const int32_t result = (o_BmUp * x) / 10;');
     expect(result.resultScale).toBe('1000');
   });
 
@@ -110,7 +110,7 @@ describe('generateCode — FR-17a worked examples from the spec', () => {
     const result = generateCode('result2', model);
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
-    expect(result.statement).toBe('int32_t result2 = (o_BmUp * 1000) / x;');
+    expect(result.statement).toBe('const int32_t result2 = (o_BmUp * 1000) / x;');
     expect(result.resultScale).toBe('1000');
   });
 
@@ -124,12 +124,14 @@ describe('generateCode — FR-17a worked examples from the spec', () => {
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
     expect(result.hasZeroDivisionGuard).toBe(true);
+    // ガード変数はif/elseで後から代入するためconstを付与できない（プロジェクトの規約上
+    // 三項演算子は使わない）。最終的な提案先の変数(result3)は単純代入のためconstを付与する。
     expect(result.statement).toContain('int32_t tmp1;');
     expect(result.statement).toContain('if (x != 0) {');
     expect(result.statement).toContain('tmp1 = (o_BmUp * 1000) / x;');
     expect(result.statement).toContain('} else {');
     expect(result.statement).toContain('tmp1 = 0;');
-    expect(result.statement).toContain('int32_t result3 = tmp1;');
+    expect(result.statement).toContain('const int32_t result3 = tmp1;');
   });
 
   it('does not set hasZeroDivisionGuard when the denominator range cannot include zero', () => {
@@ -280,6 +282,58 @@ describe('generateCode — overflow avoidance and type widening (FR-18, FR-18a)'
   });
 });
 
+describe('generateCode — precision-reduction fallback when full precision overflows all types', () => {
+  it('falls back to a reduced-precision multiplication when the full-precision raw product overflows every type but the target-scale result would fit', () => {
+    // a, bはどちらもscale=10^10、値域0~1000。完全精度で掛けると自然スケールは10^20になり、
+    // 生の積（値域0~10^6を10^20倍）はUINT64(最大約1.8*10^19)にも収まらずオーバーフロー回避不可能になる。
+    // しかし要求精度2桁(目的スケール100)での最終結果（0~10^8）はINT32に楽に収まるため、
+    // フォールバック（右オペランドを先に目的スケール相当まで縮小してから掛ける）で救えるはず。
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1e10, dataType: 'INT32', range: { min: 0, max: 1000 }, assumedValue: 3 }),
+      value({ name: 'b', scale: 1e10, dataType: 'INT32', range: { min: 0, max: 1000 }, assumedValue: 4 }),
+      formula({ name: 'result', expression: 'a * b', requiredPrecision: 2, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.overflowFallbackNote).toBeDefined();
+    expect(result.overflowFallbackNote).toContain('精度を一部犠牲');
+    expect(result.resultScale).toBe('100');
+    // 仕様上の（実数の）計算結果はフォールバックの影響を受けない
+    expect(result.previewValue).toBe(12); // 3 * 4
+    // 固定小数点シミュレーション: 目的スケール100なので 12 * 100 = 1200 が正確に得られること
+    // （右オペランドをスケール1、左オペランドをスケール100へ分担して縮小してから掛ける:
+    //   3 * 100 = 300, 4 * 1 = 4, 300 * 4 = 1200）
+    expect(result.fixedPointRawValue).toBe('1200');
+  });
+
+  it('does not use the fallback (and does not report overflowFallbackNote) for ordinary formulas that already fit', () => {
+    const model = new FakeModel([
+      value({ name: 'a', scale: 100, dataType: 'INT32', range: { min: 0, max: 100 } }),
+      value({ name: 'b', scale: 100, dataType: 'INT32', range: { min: 0, max: 100 } }),
+      formula({ name: 'result', expression: 'a * b', requiredPrecision: 2, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.overflowFallbackNote).toBeUndefined();
+  });
+
+  it('still reports blocked (no silent fallback) when even the target-scale result cannot fit any type', () => {
+    // 値域・要求精度そのものが、どの型でも表現できないほど大きい、真に解決不可能なケース。
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1, dataType: 'INT64', range: { min: 0, max: 1e15 }, assumedValue: 1 }),
+      value({ name: 'b', scale: 1, dataType: 'INT64', range: { min: 0, max: 1e15 }, assumedValue: 1 }),
+      formula({ name: 'result', expression: 'a * b', requiredPrecision: 0, preferredDataType: 'INT64' })
+    ]);
+    const result = generateCode('result', model);
+    expect(result.status).toBe('blocked');
+    if (result.status !== 'blocked') return;
+    expect(result.reason).toBe('plan-error');
+    expect(result.message).toContain('オーバーフロー回避不可能');
+  });
+});
+
 describe('generateCode — explicit casts only where actually needed (FR-18b/c/d)', () => {
   it('does not add redundant casts when operand types and scales already match', () => {
     const model = new FakeModel([
@@ -290,7 +344,7 @@ describe('generateCode — explicit casts only where actually needed (FR-18b/c/d
     const result = generateCode('sum', model);
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
-    expect(result.statement).toBe('int32_t sum = a + b;');
+    expect(result.statement).toBe('const int32_t sum = a + b;');
   });
 
   it('adds an explicit cast when combining differently-typed operands', () => {
@@ -304,6 +358,23 @@ describe('generateCode — explicit casts only where actually needed (FR-18b/c/d
     if (result.status !== 'ok') return;
     expect(result.statement).toContain('(int64_t)a');
     expect(result.statement).not.toContain('(int64_t)b');
+  });
+
+  it('collapses a redundant double cast instead of emitting e.g. (int64_t)(int32_t)(...) (user-reported readability issue)', () => {
+    // xはINT64で登録されているが、要求精度から導かれるスケール変換のために内部でrescale()が
+    // 一旦INT32へ絞り込み、その直後にhelloの希望データ型INT64へ再度キャストし直す、という流れが
+    // 起こり得る。素直に実装すると (int64_t)(int32_t)(...) のような無意味な二重キャストが
+    // コードへ残ってしまい、レビュー時に「このキャストの並びは正しいか」を余計に確認させる
+    // 原因になっていた。1回のキャストへまとめられていることを確認する。
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1000, dataType: 'INT64', range: { min: 0, max: 1000000000 }, assumedValue: 500000000 }),
+      formula({ name: 'hello', expression: 'x', requiredPrecision: 0, preferredDataType: 'INT64' })
+    ]);
+    const result = generateCode('hello', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toBe('const int64_t hello = (int64_t)(x / 1000LL);');
+    expect(result.statement).not.toMatch(/\(int64_t\)\(int32_t\)/);
   });
 });
 
@@ -319,6 +390,9 @@ describe('generateCode — function selection (FR-05, FR-16)', () => {
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
     expect(result.statement).toContain('sqrt_i32(x)');
+    // sqrt_i64 も値域を満たすため、複数案の1つとして提示されること
+    expect(result.alternatives).toHaveLength(1);
+    expect(result.alternatives?.[0].statement).toContain('sqrt_i64(');
   });
 
   it('reports that no matching function exists when the value range is out of bounds for all candidates', () => {
@@ -332,6 +406,75 @@ describe('generateCode — function selection (FR-05, FR-16)', () => {
     if (result.status !== 'blocked') return;
     expect(result.reason).toBe('plan-error');
     expect(result.message).toContain('適合する登録済み関数要素');
+  });
+});
+
+describe('generateCode — multiple proposals when the function selection is ambiguous (複数案)', () => {
+  function twoSqrtCandidatesModel() {
+    return new FakeModel([
+      value({ name: 'x', scale: 1, dataType: 'INT32', range: { min: 0, max: 100 }, assumedValue: 16 }),
+      fn({ name: 'sqrt_i32', mathFunction: 'sqrt', argScale: 1, argType: 'INT32', argRange: { min: 0, max: 1000 }, returnType: 'INT32', returnScale: 1 }),
+      fn({ name: 'sqrt_i64', mathFunction: 'sqrt', argScale: 1000, argType: 'INT64', argRange: { min: 0, max: 1000 }, returnType: 'INT64', returnScale: 1000 }),
+      formula({ name: 'root', expression: 'sqrt(x)', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+  }
+
+  it('does not produce alternatives when only one registered function covers the required range', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, dataType: 'INT32', range: { min: 0, max: 100 } }),
+      fn({ name: 'sqrt_i32', mathFunction: 'sqrt', argScale: 1, argType: 'INT32', argRange: { min: 0, max: 1000 } }),
+      formula({ name: 'root', expression: 'sqrt(x)', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('root', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.alternatives).toBeUndefined();
+  });
+
+  it('lists the label and code of the non-chosen candidate as an alternative', () => {
+    const result = generateCode('root', twoSqrtCandidatesModel());
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toContain('sqrt_i32(');
+    expect(result.alternatives).toHaveLength(1);
+    const alt = result.alternatives?.[0];
+    expect(alt?.label).toContain('sqrt_i32');
+    expect(alt?.label).toContain('sqrt_i64');
+    expect(alt?.statement).toContain('sqrt_i64(');
+    expect(alt?.forcedChoice).toEqual({ callSiteIndex: 0, functionName: 'sqrt_i64' });
+  });
+
+  it('reproduces the alternative statement exactly when re-invoked with its forcedChoice (used for live-input recompute)', () => {
+    const model = twoSqrtCandidatesModel();
+    const primary = generateCode('root', model);
+    expect(primary.status).toBe('ok');
+    if (primary.status !== 'ok') return;
+    const alt = primary.alternatives?.[0];
+    expect(alt).toBeDefined();
+    if (!alt) return;
+
+    const rebuilt = generateCode('root', model, { forcedChoice: alt.forcedChoice });
+    expect(rebuilt.status).toBe('ok');
+    if (rebuilt.status !== 'ok') return;
+    expect(rebuilt.statement).toBe(alt.statement);
+    expect(rebuilt.resultType).toBe(alt.resultType);
+    // forcedChoiceを指定した再計算では、さらにその代替案の代替案は作らない
+    expect(rebuilt.alternatives).toBeUndefined();
+  });
+
+  it('respects live input overrides for an alternative candidate\'s preview, same as the primary proposal', () => {
+    const model = twoSqrtCandidatesModel();
+    const primary = generateCode('root', model);
+    expect(primary.status).toBe('ok');
+    if (primary.status !== 'ok') return;
+    const alt = primary.alternatives?.[0];
+    expect(alt).toBeDefined();
+    if (!alt) return;
+
+    const rebuilt = generateCode('root', model, { overrides: { x: 25 }, forcedChoice: alt.forcedChoice });
+    expect(rebuilt.status).toBe('ok');
+    if (rebuilt.status !== 'ok') return;
+    expect(rebuilt.previewValue).toBe(5); // sqrt(25)
   });
 });
 
@@ -419,7 +562,7 @@ describe('generateCode — additional scale-handling scenarios', () => {
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
     // a はスケール10なので、共通スケール100に合わせるため *10 の調整が入る
-    expect(result.statement).toBe('int32_t sum2 = (a * 10) + b;');
+    expect(result.statement).toBe('const int32_t sum2 = (a * 10) + b;');
   });
 
   it('reproduces the doc example omega = rpm * 2 * PI / 60 end to end', () => {
@@ -444,7 +587,7 @@ describe('generateCode — additional scale-handling scenarios', () => {
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
     // natural scale = 1*1 = 1 < target 1000 なので、ルートで *1000 に引き上げられる
-    expect(result.statement).toBe('int32_t prod = (a * b) * 1000;');
+    expect(result.statement).toBe('const int32_t prod = (a * b) * 1000;');
     expect(result.resultScale).toBe('1000');
   });
 });
@@ -491,7 +634,7 @@ describe('generateCode — configurable C type names (project settings)', () => 
     const result = generateCode('result', model);
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
-    expect(result.statement).toBe('int32_t result = x + y;');
+    expect(result.statement).toBe('const int32_t result = x + y;');
   });
 
   it('substitutes project-configured type names (e.g. T_INT32) into the generated statement', () => {
@@ -506,7 +649,7 @@ describe('generateCode — configurable C type names (project settings)', () => 
     const result = generateCode('result', model);
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
-    expect(result.statement).toBe('T_INT32 result = x + y;');
+    expect(result.statement).toBe('const T_INT32 result = x + y;');
   });
 
   it('substitutes the configured type name inside zero-division guard statements too', () => {
@@ -538,7 +681,7 @@ describe('generateCode — configurable C type names (project settings)', () => 
     const result = generateCode('result', model);
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
-    expect(result.statement).toBe('int64_t result = x + y;');
+    expect(result.statement).toBe('const int64_t result = x + y;');
   });
 });
 
@@ -879,7 +1022,7 @@ describe('generateCode — fixed-point simulation preview (実行結果シミュ
       value({ name: 'b', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 2 }),
       formula({ name: 'result', expression: 'a / b', requiredPrecision: 0, preferredDataType: 'INT32' })
     ]);
-    const result = generateCode('result', model, { a: 9 });
+    const result = generateCode('result', model, { overrides: { a: 9 } });
     expect(result.status).toBe('ok');
     if (result.status !== 'ok') return;
     expect(result.previewValue).toBe(4.5);
@@ -986,5 +1129,116 @@ describe('generateCode — fixed-point simulation preview (実行結果シミュ
     expect(result.previewValue).toBe(50);
     expect(result.fixedPointRawValue).toBe('50000000');
     expect(result.fixedPointPreviewValue).toBe(50);
+  });
+});
+
+describe('generateCode — decompose option (長い式を項ごとに中間変数へ分解する提案)', () => {
+  it('does not decompose by default (decompose omitted)', () => {
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1, range: { min: 0, max: 100 }, assumedValue: 3 }),
+      value({ name: 'b', scale: 1, range: { min: 0, max: 100 }, assumedValue: 2 }),
+      formula({ name: 'sum', expression: 'a + b', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('sum', model);
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toBe('const int32_t sum = a + b;');
+  });
+
+  it("decomposes the user-reported example (a-b)^2+(a+b)^2-cos(c) into 3 intermediate variables", () => {
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1, range: { min: 0, max: 100 }, assumedValue: 5 }),
+      value({ name: 'b', scale: 1, range: { min: 0, max: 100 }, assumedValue: 3 }),
+      value({ name: 'c', scale: 1, range: { min: 0, max: 10 }, assumedValue: 0 }),
+      fn({ name: 'cos_i32', mathFunction: 'cos', argScale: 1, argRange: { min: -1000, max: 1000 }, returnScale: 1000 }),
+      formula({ name: 'result', expression: '(a-b)^2+(a+b)^2-cos(c)', requiredPrecision: 3, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model, { decompose: true });
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    // 3つの中間変数（宣言・代入文）+ 最後の結合文、という形になっていること
+    const lines = result.statement.split('\n');
+    expect(lines).toHaveLength(4);
+    expect(lines[0]).toMatch(/^const int32_t tmp1 = .*\(a - b\).*\(a - b\).*;$/); // (a-b)^2 -> (a-b)*(a-b)
+    expect(lines[1]).toMatch(/^const int32_t tmp2 = .*\(a \+ b\).*\(a \+ b\).*;$/); // (a+b)^2
+    expect(lines[2]).toMatch(/^const int32_t tmp3 = cos_i32\(c\);$/);
+    // 最後の結合文は中間変数名だけを使って組み立てられ、符号(+, +, -)も保たれていること。
+    // tmp1・tmp2はスケール1（a,bのスケール1由来）、tmp3はスケール1000（cos_i32のreturnScale）
+    // のため、combining文の中でスケールを合わせる*1000が入る（FR-17a、分解の有無で変わらない）。
+    // いずれも設定後に値が変わらないためconstを付与する。
+    expect(lines[3]).toBe('const int32_t result = ((tmp1 + tmp2) * 1000) - tmp3;');
+  });
+
+  it('produces the exact same value/type/scale whether decomposed or not (pure code-shape change)', () => {
+    const model = () =>
+      new FakeModel([
+        value({ name: 'a', scale: 1, range: { min: 0, max: 100 }, assumedValue: 5 }),
+        value({ name: 'b', scale: 1, range: { min: 0, max: 100 }, assumedValue: 3 }),
+        value({ name: 'c', scale: 1, range: { min: 0, max: 10 }, assumedValue: 0 }),
+        fn({ name: 'cos_i32', mathFunction: 'cos', argScale: 1, argRange: { min: -1000, max: 1000 }, returnScale: 1000 }),
+        formula({ name: 'result', expression: '(a-b)^2+(a+b)^2-cos(c)', requiredPrecision: 3, preferredDataType: 'INT32' })
+      ]);
+    const plain = generateCode('result', model());
+    const decomposed = generateCode('result', model(), { decompose: true });
+    expect(plain.status).toBe('ok');
+    expect(decomposed.status).toBe('ok');
+    if (plain.status !== 'ok' || decomposed.status !== 'ok') return;
+    expect(decomposed.resultType).toBe(plain.resultType);
+    expect(decomposed.resultScale).toBe(plain.resultScale);
+    expect(decomposed.previewValue).toBe(plain.previewValue);
+    expect(decomposed.fixedPointRawValue).toBe(plain.fixedPointRawValue);
+    expect(decomposed.fixedPointPreviewValue).toBe(plain.fixedPointPreviewValue);
+    // コードの見た目だけが変わっていること
+    expect(decomposed.statement).not.toBe(plain.statement);
+  });
+
+  it('has no effect when the top level is not a +/- chain (nothing to decompose)', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, range: { min: 0, max: 100 }, assumedValue: 16 }),
+      fn({ name: 'sqrt_i32', mathFunction: 'sqrt', argScale: 1, argRange: { min: 0, max: 1000 } }),
+      formula({ name: 'root', expression: 'sqrt(x)', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const plain = generateCode('root', model, {});
+    const decomposed = generateCode('root', model, { decompose: true });
+    expect(plain.status).toBe('ok');
+    expect(decomposed.status).toBe('ok');
+    if (plain.status !== 'ok' || decomposed.status !== 'ok') return;
+    expect(decomposed.statement).toBe(plain.statement);
+  });
+
+  it('places a zero-division guard occurring inside a term before that term\'s intermediate variable assignment', () => {
+    const model = new FakeModel([
+      value({ name: 'a', scale: 1, range: { min: -1000, max: 1000 }, assumedValue: 8 }),
+      value({ name: 'b', scale: 1, range: { min: -10, max: 10 }, assumedValue: 2 }),
+      value({ name: 'e', scale: 1, range: { min: 0, max: 100 }, assumedValue: 1 }),
+      formula({ name: 'result', expression: '(a / b) + e', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('result', model, { decompose: true });
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.hasZeroDivisionGuard).toBe(true);
+    // ガード用の中間変数(tmp1)の宣言が、分解された項の中間変数(tmp2)より前に出ていること
+    const guardIndex = result.statement.indexOf('tmp1');
+    const termIndex = result.statement.indexOf('tmp2 =');
+    expect(guardIndex).toBeGreaterThanOrEqual(0);
+    expect(termIndex).toBeGreaterThan(guardIndex);
+    expect(result.previewValue).toBe(5); // 8/2 + 1
+  });
+
+  it('applies decompose to alternatives (複数案) as well, when both are requested together', () => {
+    const model = new FakeModel([
+      value({ name: 'x', scale: 1, dataType: 'INT32', range: { min: 0, max: 100 }, assumedValue: 16 }),
+      value({ name: 'e', scale: 1, range: { min: 0, max: 10 }, assumedValue: 1 }),
+      fn({ name: 'sqrt_i32', mathFunction: 'sqrt', argScale: 1, argType: 'INT32', argRange: { min: 0, max: 1000 }, returnType: 'INT32', returnScale: 1 }),
+      fn({ name: 'sqrt_i64', mathFunction: 'sqrt', argScale: 1000, argType: 'INT64', argRange: { min: 0, max: 1000 }, returnType: 'INT64', returnScale: 1000 }),
+      formula({ name: 'root', expression: 'sqrt(x) + e', requiredPrecision: 0, preferredDataType: 'INT32' })
+    ]);
+    const result = generateCode('root', model, { decompose: true });
+    expect(result.status).toBe('ok');
+    if (result.status !== 'ok') return;
+    expect(result.statement).toContain('tmp1 = sqrt_i32(x)');
+    expect(result.alternatives).toHaveLength(1);
+    expect(result.alternatives?.[0].statement).toContain('sqrt_i64(');
+    expect(result.alternatives?.[0].statement).toContain('tmp1 =');
   });
 });

@@ -2,7 +2,7 @@
   "name": "calc-suggester",
   "displayName": "固定小数点演算コード提案ツール",
   "description": "C言語向け固定小数点演算コード提案ツール（要求精度を満たしオーバーフローを回避した固定小数点演算コードの提案）",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "engines": {
     "vscode": "^1.85.0"
@@ -70,6 +70,11 @@
         "icon": "$(edit)"
       },
       {
+        "command": "calcSuggester.editElementByName",
+        "title": "要素を編集（名前指定）",
+        "category": "演算コード提案"
+      },
+      {
         "command": "calcSuggester.deleteElement",
         "title": "要素を削除",
         "category": "演算コード提案",
@@ -85,7 +90,7 @@
         "command": "calcSuggester.setBookmarkAtCursor",
         "title": "ブックマーク位置をエディタで選択...",
         "category": "演算コード提案",
-        "icon": "$(bookmark)"
+        "icon": "$(link)"
       },
       {
         "command": "calcSuggester.registerComponent",
@@ -122,6 +127,12 @@
       {
         "command": "calcSuggester.clearBookmark",
         "title": "ブックマークを解除",
+        "category": "演算コード提案",
+        "icon": "$(circle-slash)"
+      },
+      {
+        "command": "calcSuggester.autoBookmarkInFunction",
+        "title": "この関数内の宣言を自動認識してブックマーク",
         "category": "演算コード提案"
       },
       {
@@ -177,7 +188,17 @@
         },
         {
           "command": "calcSuggester.setBookmarkAtCursor",
-          "when": "view == calcSuggester.elements && viewItem =~ /^element-/",
+          "when": "view == calcSuggester.elements && viewItem =~ /^element-(value|formula|function)$/",
+          "group": "inline@4"
+        },
+        {
+          "command": "calcSuggester.clearBookmark",
+          "when": "view == calcSuggester.elements && viewItem =~ /^element-(value|formula|function)-bookmarked$/",
+          "group": "inline@5"
+        },
+        {
+          "command": "calcSuggester.setBookmarkAtCursor",
+          "when": "view == calcSuggester.elements && viewItem =~ /^element-(value|formula|function)$/",
           "group": "1_bookmark"
         },
         {
@@ -187,7 +208,7 @@
         },
         {
           "command": "calcSuggester.clearBookmark",
-          "when": "view == calcSuggester.elements && viewItem =~ /^element-/",
+          "when": "view == calcSuggester.elements && viewItem =~ /^element-(value|formula|function)-bookmarked$/",
           "group": "1_bookmark"
         },
         {
@@ -225,6 +246,12 @@
         {
           "command": "calcSuggester.registerComponent",
           "when": "explorerResourceIsFolder",
+          "group": "7_calcSuggester"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "calcSuggester.autoBookmarkInFunction",
           "group": "7_calcSuggester"
         }
       ]

@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
 import type { AngleUnit, BlockVisibility, Component, Element, ElementKind, MathFunctionKind } from '../model/types';
 import type { DataType } from '../model/dataTypes';
-import { ALL_DATA_TYPES } from '../model/dataTypes';
+import { ALL_DATA_TYPES, dataTypeRange } from '../model/dataTypes';
 import { FORWARD_TRIG_KINDS, INVERSE_TRIG_KINDS, MATH_FUNCTION_ALIASES, MATH_FUNCTION_KINDS, UNITLESS_KINDS } from '../model/types';
 import { isValidCIdentifier, validateElement } from '../model/validation';
 
@@ -42,6 +42,20 @@ function mathFunctionOptions(selected: MathFunctionKind | undefined): string {
 function angleUnitOptions(selected: AngleUnit): string {
   const units: AngleUnit[] = ['radian', 'degree'];
   return units.map((u) => `<option value="${u}" ${u === selected ? 'selected' : ''}>${u}</option>`).join('');
+}
+
+/**
+ * 各データ型が表現できるフルレンジ（引数の有効範囲の初期値として使う）。
+ * INT64/UINT64の境界値はJavaScriptのNumberで正確に表現できないが、有効範囲自体が
+ * もともとnumberベースの近似値であるため（Range型）、ここでも同様にNumber変換で扱う。
+ */
+function dataTypeFullRanges(): Record<DataType, { min: number; max: number }> {
+  const result = {} as Record<DataType, { min: number; max: number }>;
+  for (const t of ALL_DATA_TYPES) {
+    const r = dataTypeRange(t);
+    result[t] = { min: Number(r.min), max: Number(r.max) };
+  }
+  return result;
 }
 
 function componentOptions(components: Component[], selected: string): string {
@@ -87,6 +101,7 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
   const visibility = el?.visibility ?? options.defaultVisibility ?? 'private';
   const isEdit = options.mode === 'edit';
   const blockNamesByComponent = buildBlockNamesByComponent(model);
+  const DATA_TYPE_FULL_RANGES = dataTypeFullRanges();
 
   const value = el?.kind === 'value' ? el : undefined;
   const formula = el?.kind === 'formula' ? el : undefined;
@@ -204,8 +219,8 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
     </div>
     <div class="row">
       <div><label>引数の倍率</label><input type="number" id="fn-argScale" value="${fn?.argScale ?? 1}" step="any" /></div>
-      <div><label>引数の有効範囲 最小</label><input type="number" id="fn-argMin" value="${fn?.argRange.min ?? 0}" /></div>
-      <div><label>引数の有効範囲 最大</label><input type="number" id="fn-argMax" value="${fn?.argRange.max ?? 1000000}" /></div>
+      <div><label>引数の有効範囲 最小</label><input type="number" id="fn-argMin" value="${fn?.argRange.min ?? DATA_TYPE_FULL_RANGES.INT32.min}" /></div>
+      <div><label>引数の有効範囲 最大</label><input type="number" id="fn-argMax" value="${fn?.argRange.max ?? DATA_TYPE_FULL_RANGES.INT32.max}" /></div>
     </div>
     <div class="row">
       <div><label>戻り値の型</label><select id="fn-returnType">${dataTypeOptions(fn?.returnType ?? 'INT32')}</select></div>
@@ -252,6 +267,18 @@ function renderHtml(webview: vscode.Webview, model: ProjectModel, options: Eleme
   }
   document.getElementById('fn-mathFunction').addEventListener('change', updateFunctionKindUI);
   updateFunctionKindUI();
+
+  // --- 引数の有効範囲を、引数の型に応じて自動補完する ---
+  // 型を選び直すたびにその型のフルレンジへ更新する（LUT実装等で範囲を制限したい場合は、
+  // 補完後に手動で狭めればよい）。既存要素の編集を開いた直後（型を触っていない間）は、
+  // 保存済みの値をそのまま尊重し上書きしない。
+  const DATA_TYPE_FULL_RANGES = ${JSON.stringify(DATA_TYPE_FULL_RANGES)};
+  document.getElementById('fn-argType').addEventListener('change', () => {
+    const r = DATA_TYPE_FULL_RANGES[document.getElementById('fn-argType').value];
+    if (!r) return;
+    document.getElementById('fn-argMin').value = r.min;
+    document.getElementById('fn-argMax').value = r.max;
+  });
 
   // --- 所属ブロック選択（コンポーネントごとの選択肢。コンポーネント変更時に選択肢を差し替える） ---
   const BLOCK_NAMES_BY_COMPONENT = ${JSON.stringify(blockNamesByComponent)};

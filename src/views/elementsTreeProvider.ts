@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
-import type { BlockVisibility, Element, ElementOrUnregistered, FormulaElement, FunctionElement, UnregisteredElement } from '../model/types';
+import type { BlockVisibility, Element, ElementOrUnregistered, FormulaElement, FunctionElement, UnregisteredElement, ValueElement } from '../model/types';
 import { effectiveAssumedValue, FORWARD_TRIG_KINDS, INVERSE_TRIG_KINDS, isReferenceVisible, MATH_FUNCTION_ALIASES, UNITLESS_KINDS } from '../model/types';
 import type { DataType } from '../model/dataTypes';
 import { parseExpression, ParseError } from '../parser/parser';
@@ -10,6 +10,7 @@ import { generateCode } from '../codegen/generate';
 import { inferRealRange } from '../codegen/rangeInfer';
 import { selectFunction } from '../codegen/functionSelect';
 import { Fraction } from '../codegen/fraction';
+import { formatPreviewNumber } from '../util/format';
 
 /**
  * 要素一覧の並び順。コンポーネント／コードブロックの階層構造は並び順に関わらず常に表示され、
@@ -145,12 +146,37 @@ function statusOf(el: ElementOrUnregistered): string {
   return el.generationState.status === 'inserted' ? '挿入済み' : '提案済み';
 }
 
-/** 単位が登録されている場合、要素名[単位]の形式で表示する。 */
+/**
+ * 単位・スケール係数を要素名にあわせて表示する。
+ * 値要素は「要素名[単位(x倍率)]」の形式（例: `length_bm[mm(x100)]`）。単位が無い場合は
+ * 「要素名[(x倍率)]」、倍率が1（実質スケールなし）の場合は倍率部分を省略する。
+ * 式要素は倍率という単一の固定値を持たない（要求精度・生成後のresultScaleは別概念）ため、
+ * 従来どおり単位のみ「要素名[単位]」の形式で表示する。
+ */
 function elementLabel(el: ElementOrUnregistered): string {
-  if ((el.kind === 'value' || el.kind === 'formula') && el.unit) {
+  if (el.kind === 'value') {
+    const parts = [el.unit ?? ''];
+    if (el.scale !== 1) parts.push(`(x${formatPreviewNumber(el.scale)})`);
+    const bracket = parts.filter(Boolean).join('');
+    return bracket ? `${el.name}[${bracket}]` : el.name;
+  }
+  if (el.kind === 'formula' && el.unit) {
     return `${el.name}[${el.unit}]`;
   }
   return el.name;
+}
+
+/**
+ * 値要素の一覧上の右寄せ表示（description）。値域が一点（min＝max）なら実質定数とみなし
+ * 「= 値」を表示する。幅のある値域（変動値）の場合は、現在の想定値と値域を「= 想定値(min~max)」
+ * の形（例: `= 50(3~100)`）で表示する。式要素の「= 実際の値(仕様上の値)」と同じ書式に揃える。
+ */
+function valueSummary(el: ValueElement): string {
+  if (el.range.min === el.range.max) {
+    return `= ${formatPreviewNumber(el.range.min)}`;
+  }
+  const current = effectiveAssumedValue(el);
+  return `= ${formatPreviewNumber(current)}(${formatPreviewNumber(el.range.min)}~${formatPreviewNumber(el.range.max)})`;
 }
 
 function iconFor(el: ElementOrUnregistered): vscode.ThemeIcon {
@@ -330,6 +356,31 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
   }
 
   /**
+   * 一覧の要素名右側に表示する式要素の要約と、希望データ型のオーバーフロー確認結果を、
+   * 1回のgenerateCode呼び出しでまとめて求める（getFormulaTypeCheckと同じ計算だが、
+   * 一覧の行表示ではこちらを使い、実行結果シミュレーション（実際の生の値）と
+   * 仕様上の（実数の）計算結果を両方あわせて「= 実際の値(仕様上の値)」の形で示す）。
+   */
+  private getFormulaSummary(el: FormulaElement): { preview?: string; check: FormulaTypeCheck } {
+    try {
+      const result = generateCode(el.name, this.model);
+      if (result.status !== 'ok') {
+        return { check: { status: 'unchecked', reason: result.message } };
+      }
+      let preview: string | undefined;
+      if (result.fixedPointRawValue !== undefined && result.previewValue !== undefined) {
+        preview = `= ${result.fixedPointRawValue}(${formatPreviewNumber(result.previewValue)})`;
+      } else if (result.previewValue !== undefined) {
+        preview = `= ${formatPreviewNumber(result.previewValue)}`;
+      }
+      const check: FormulaTypeCheck = result.typeDiff ? { status: 'diff', ...result.typeDiff } : { status: 'ok' };
+      return { preview, check };
+    } catch (e) {
+      return { check: { status: 'unchecked', reason: e instanceof Error ? e.message : String(e) } };
+    }
+  }
+
+  /**
    * 式が数学関数の一般名（sin, sqrt等）で関数を呼び出している場合、一覧上は「参照(未登録)」に
    * 見えてしまう（一般名そのものに一致する要素は存在しないため）。実際にはFR-16の関数選定で
    * 具体的な登録済み関数要素へ解決されるので、その解決結果を表示用に求める（簡易版:
@@ -454,11 +505,30 @@ export class ElementsTreeProvider implements vscode.TreeDataProvider<Node> {
     if (el.kind === 'unregistered') {
       item.description = `！未登録 (候補: ${el.originHint === 'function' ? '関数' : '値/式'})`;
     } else {
+      // ブックマークの登録済み／未登録で、一覧上のアイコン（package.jsonのview/item/context、
+      // inline@のwhen句）を切り替えられるよう、contextValueにも状態を反映する。
+      if (el.bookmark) item.contextValue += '-bookmarked';
       // 所属コンポーネント／ブロックは常にツリーの階層構造（グループ・ブロックノード）自体が
       // 示しているため、ここでは二重表示しない（FR-32）。
-      const parts = [statusOf(el)];
+      // 値・式・関数要素は、一覧上で値域・計算結果・割り当て関数が一目で分かるよう、要素名の
+      // 右側（description領域）に要約を先頭に出す。
+      // 値要素: 「= 値」（固定値）または「= MIN ~ MAX」（値域のある変動値）
+      // 式要素: 「= 実行結果シミュレーションの生の値(仕様上の実数値)」
+      // 関数要素: 割り当てられている数学関数の種類（例: cos）
+      const parts: string[] = [];
+      let formulaCheck: FormulaTypeCheck = { status: 'ok' };
+      if (el.kind === 'value') {
+        parts.push(valueSummary(el));
+      } else if (el.kind === 'function') {
+        parts.push(el.mathFunction);
+      } else if (el.kind === 'formula') {
+        const summary = this.getFormulaSummary(el);
+        if (summary.preview) parts.push(summary.preview);
+        formulaCheck = summary.check;
+      }
+      parts.push(statusOf(el));
       if (el.kind === 'formula') {
-        const check = this.getFormulaTypeCheck(el);
+        const check = formulaCheck;
         if (check.status === 'diff') {
           item.iconPath = new vscode.ThemeIcon('warning', new vscode.ThemeColor('problemsWarningIcon.foreground'));
           item.tooltip = `希望データ型 ${check.preferred} ではオーバーフローを回避できず、${check.actual} への拡大が必要です（FR-18a）`;

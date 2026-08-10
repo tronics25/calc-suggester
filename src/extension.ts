@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { ProjectModel } from './model/projectModel';
 import { ElementsTreeProvider } from './views/elementsTreeProvider';
 import { BookmarkDecorationManager } from './providers/bookmarkDecorations';
+import { BookmarkCodeLensProvider } from './providers/bookmarkCodeLens';
 import { registerCommands } from './commands/registerCommands';
 
 export function activate(context: vscode.ExtensionContext): void {
@@ -16,6 +17,12 @@ export function activate(context: vscode.ExtensionContext): void {
   const treeProvider = new ElementsTreeProvider(model);
   const decorations = new BookmarkDecorationManager(model, context.extensionUri);
   context.subscriptions.push(decorations);
+
+  const codeLensProvider = new BookmarkCodeLensProvider(model);
+  context.subscriptions.push(vscode.languages.registerCodeLensProvider({ scheme: 'file' }, codeLensProvider));
+  // 要素一覧が更新される（登録内容の変更、コード提案の挿入等）たびにCodeLensの内容
+  // （想定値・計算結果プレビュー）も更新されるようにする。
+  context.subscriptions.push(treeProvider.onDidChangeTreeData(() => codeLensProvider.refresh()));
 
   context.subscriptions.push(vscode.window.registerTreeDataProvider('calcSuggester.elements', treeProvider));
 
@@ -33,13 +40,14 @@ export function activate(context: vscode.ExtensionContext): void {
       const changed = decorations.reresolveForDocument(doc);
       if (changed) treeProvider.refresh();
       refreshActiveEditorDecorations();
+      codeLensProvider.refresh();
     })
   );
 
   const watcher = vscode.workspace.createFileSystemWatcher('**/.calc-suggest/**');
   const onConfigChanged = () => {
     model.reload();
-    treeProvider.refresh();
+    treeProvider.refresh(); // onDidChangeTreeData経由でcodeLensProvider.refresh()も連動する
     refreshActiveEditorDecorations();
   };
   watcher.onDidChange(onConfigChanged);

@@ -1,16 +1,36 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
 import type { Element } from '../model/types';
+import { effectiveAssumedValue } from '../model/types';
 import { toPosix } from '../model/store';
 import { reresolveBookmark } from '../bookmarks/bookmarkManager';
+import { evaluateFormula } from '../eval/evaluate';
+import { formatPreviewNumber } from '../util/format';
 import * as path from 'node:path';
 
-function describeElement(el: Element): string {
+function describeElement(el: Element, model: ProjectModel): string {
   if (el.kind === 'value') {
-    return `**${el.name}**（値）\n\n単位: ${el.unit ?? '(無次元)'} ／ 値域: ${el.range.min}〜${el.range.max} ／ 型: ${el.dataType} ／ スケール: ${el.scale}`;
+    const current = effectiveAssumedValue(el);
+    return (
+      `**${el.name}**（値）\n\n` +
+      `単位: ${el.unit ?? '(無次元)'} ／ 値域: ${el.range.min}〜${el.range.max} ／ 型: ${el.dataType} ／ スケール: ${el.scale}\n\n` +
+      `現在の想定値: **${formatPreviewNumber(current)}**${el.assumedValue === undefined ? '（未設定、値域の中央値）' : ''}`
+    );
   }
   if (el.kind === 'formula') {
-    return `**${el.name}**（式）\n\n計算式: \`${el.expression}\`\n\n要求精度: 小数第${el.requiredPrecision}位 ／ 希望データ型: ${el.preferredDataType}`;
+    let previewLine: string;
+    try {
+      const value = evaluateFormula(el.name, model);
+      previewLine = Number.isFinite(value) ? `計算結果プレビュー（想定値ベース）: **${formatPreviewNumber(value)}**` : '計算結果プレビュー: 計算できません（NaN/Infinity）';
+    } catch (e) {
+      previewLine = `計算結果プレビュー: 計算できません（${e instanceof Error ? e.message : String(e)}）`;
+    }
+    return (
+      `**${el.name}**（式）\n\n` +
+      `計算式: \`${el.expression}\`\n\n` +
+      `要求精度: 小数第${el.requiredPrecision}位 ／ 希望データ型: ${el.preferredDataType}\n\n` +
+      previewLine
+    );
   }
   return `**${el.name}**（関数: ${el.mathFunction}）\n\n引数: ${el.argType} ／ 戻り値: ${el.returnType}`;
 }
@@ -70,7 +90,7 @@ export class BookmarkDecorationManager {
       if (!el.bookmark || el.bookmark.file !== relFile) continue;
       const line = Math.max(0, Math.min(el.bookmark.line, editor.document.lineCount - 1));
       const range = new vscode.Range(line, 0, line, 0);
-      const option: vscode.DecorationOptions = { range, hoverMessage: new vscode.MarkdownString(describeElement(el)) };
+      const option: vscode.DecorationOptions = { range, hoverMessage: new vscode.MarkdownString(describeElement(el, this.model)) };
       if (el.bookmark.resolved) resolvedRanges.push(option);
       else unresolvedRanges.push(option);
     }

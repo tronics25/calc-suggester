@@ -1,7 +1,7 @@
 import type { Expr } from '../parser/ast';
 import { parseExpression } from '../parser/parser';
 import type { ElementLookup } from '../parser/analyze';
-import type { FormulaElement, FormulaGenerationState, FunctionElement, Range } from '../model/types';
+import type { FormulaElement, FormulaGenerationState, FunctionElement, MathFunctionKind, Range } from '../model/types';
 import { MATH_FUNCTION_ALIASES } from '../model/types';
 import type { DataType } from '../model/dataTypes';
 import { Fraction, lcmFraction } from './fraction';
@@ -25,6 +25,31 @@ export interface ZeroDivisionGuard {
   conditionOperandCode: string;
   /** 分母が0でない場合に代入する、通常の計算式 */
   safeExprCode: string;
+}
+
+/**
+ * 関数呼び出し（sin, sqrt等の一般名記法によるもの）1箇所につき、条件（値域・型・単位・倍率）を
+ * 満たす登録済み関数要素が複数あった場合の記録。「複数案」の提示（generate.ts側）に使う。
+ * callSiteIndex は式ASTを先頭から辿った際の関数呼び出しの出現順（0始まり）。同じ式に対して
+ * forcedFunctionChoiceの有無に関わらず常に同じ順序で採番されるため、複数回の再計画（プライマリ案・
+ * 各代替案）をまたいで同じ呼び出し箇所を安定して指し示せる。
+ */
+export interface FunctionAmbiguity {
+  callSiteIndex: number;
+  mathKind: MathFunctionKind;
+  chosenName: string;
+  alternativeNames: string[];
+}
+
+/**
+ * トップレベルの+/-の連鎖を項ごとに中間変数へ分解する提案（planFormulaDecomposed）で、
+ * 各項につき1つ生成される「宣言・代入文」の情報。generate.ts側でC文として出力する。
+ */
+export interface DecompositionStatement {
+  tempName: string;
+  type: DataType;
+  /** 代入するRHSの式（すでに完成した1つのC式。この項自身のキャスト等も含む）。 */
+  code: string;
 }
 
 export interface PlanNode {
@@ -51,6 +76,13 @@ export interface PlanNode {
    * 計算できない場合（該当する葉の値が無い、ゼロ除算等）は undefined のままにする。
    */
   value?: bigint;
+  /**
+   * このノードがcastToによる型変換「のみ」で得られたものである場合、そのキャスト元
+   * （＝キャスト以外の演算を経ていない、一番元のノード）。二重・三重キャスト
+   * （例: `(int64_t)(int32_t)x`）を避けるため、castToが再度呼ばれた際にここまで遡って
+   * 1回のキャストへまとめ直すのに使う（詳しくはcastToのコメント参照）。
+   */
+  preCastNode?: PlanNode;
 }
 
 export interface PlanContext {
@@ -84,6 +116,40 @@ export interface PlanContext {
    * 呼び出し元との後方互換性のため）。
    */
   leafRealValue?: (name: string) => number | undefined;
+  /**
+   * 次に処理する関数呼び出し箇所（一般名記法によるもの・直接名指定によるもの問わず）に振る
+   * 出現順インデックス（0始まり、呼び出しごとに増加する）。「複数案」提示のため、どの呼び出し箇所の
+   * 話かを複数回の再計画をまたいで安定して特定するのに使う（詳しくはFunctionAmbiguity参照）。
+   */
+  nextCallSiteIndex: number;
+  /**
+   * 指定した呼び出し箇所（callSiteIndex）でのみ、通常の自動選定(selectFunction)の代わりに
+   * この名前の関数要素を強制的に使う。代替案（他の適合候補を使った場合のコード）を
+   * 生成するために、generate.ts側から1箇所だけ指定して再計画する際に使う。
+   */
+  forcedFunctionChoice?: { callSiteIndex: number; functionName: string };
+  /**
+   * 一般名記法（sin, sqrt等）による関数呼び出しのうち、条件を満たす登録済み関数要素が
+   * 複数あった箇所の記録（発見順）。generate.ts側で、これを元に代替案を生成する。
+   */
+  functionAmbiguities: FunctionAmbiguity[];
+  /**
+   * planFormulaDecomposedによる分解提案で生成された、各項の中間変数の宣言・代入文（項の順）。
+   * generate.ts側でゼロ除算ガードの後・最終文の前に出力する。
+   */
+  decompositionStatements: DecompositionStatement[];
+  /**
+   * 乗算の完全精度の生の積（FR-17a、除算前の掛け算）が全てのデータ型の表現範囲を超える場合に、
+   * 一部の精度を犠牲にしてでもオーバーフローを回避するフォールバック案の生成を許可するかどうか。
+   * 既定はfalse（常に完全精度、収まらなければエラー）。generate.ts側で、完全精度での生成が
+   * 失敗した場合にのみtrueで再計画し、フォールバック案として提示する。
+   */
+  allowPrecisionFallback: boolean;
+  /**
+   * allowPrecisionFallbackがtrueの場合に、実際にこのフォールバック（精度を一部犠牲にする経路）が
+   * 使われたかどうか。generate.ts側で、その旨をユーザーへ注意書きとして提示するために使う。
+   */
+  precisionFallbackApplied: boolean;
 }
 
 function nextTempName(ctx: PlanContext): string {
@@ -109,19 +175,32 @@ function wrap(node: PlanNode): string {
  * 変更だけで表現する（冗長なキャストを避け、慣用的なC言語表現にする）。
  * キャスト自体は数値を変えない（ツールが選ぶ型は常に値域に収まることを保証しているため）ので、
  * シミュレーション値(value)はそのまま引き継ぐ。
+ *
+ * 二重キャストの回避（ユーザー報告のレビュー阻害要因）:
+ * rescale()等の内部処理は、演算の途中で一旦「その時点で十分な最小の型」へキャストしてから、
+ * 呼び出し元がさらに別の目的の型へキャストし直す、という流れが起こり得る（例: 除算後にいったん
+ * INT32へ絞り込み、直後にその式全体の希望データ型INT64へ再度キャストする等）。この場合、素直に
+ * 実装すると `(int64_t)(int32_t)(...)` のように無意味な二重キャストがコード上に残ってしまい、
+ * MISRA等のレビューで「このキャストの並びは正しいか」を余計に確認させる原因になる。
+ * ツールが選ぶ型は常にその時点の値域を安全に表現できることを保証しているため、途中のキャストを
+ * 経由してもしなくても実行時の値は変わらない。そこで、キャストのみで得られたノード（間に演算を
+ * 挟んでいないもの）を再度キャストする際は、直前のキャストを経由せずキャスト元まで遡って
+ * 1回のキャストへまとめ、`(int64_t)(...)` のような単純な形に保つ。
  */
 function castTo(node: PlanNode, type: DataType, ctx: PlanContext): PlanNode {
   if (node.type === type) return node;
   if (node.isLiteral && node.literalValue !== undefined) {
     return { ...node, type, code: `${node.literalValue}${literalSuffix(type)}` };
   }
+  const source = node.preCastNode ?? node;
   return {
     scale: node.scale,
     realRange: node.realRange,
     type,
-    code: `(${ctx.typeNames[type]})${wrap(node)}`,
+    code: `(${ctx.typeNames[type]})${wrap(source)}`,
     isAtom: true,
-    value: node.value
+    value: node.value,
+    preCastNode: source
   };
 }
 
@@ -258,20 +337,66 @@ function planMul(l: PlanNode, r: PlanNode, ctx: PlanContext): PlanNode {
   const realRange = mulRange(l.realRange, r.realRange);
   const targetScale = naturalScale.compare(ctx.formulaTargetScale) > 0 ? ctx.formulaTargetScale : naturalScale;
 
-  const rawType = pickTypeOrThrow(scaledIntRange(realRange, naturalScale));
-  const workingType = widerOf(widerOf(l.type, r.type), rawType);
-  const lCast = castTo(l, workingType, ctx);
-  const rCast = castTo(r, workingType, ctx);
-  const rawValue = lCast.value !== undefined && rCast.value !== undefined ? lCast.value * rCast.value : undefined;
-  const raw: PlanNode = {
-    scale: naturalScale,
+  const rawRange = scaledIntRange(realRange, naturalScale);
+  const rawType = pickMinimalType(rawRange);
+  if (rawType) {
+    // 完全精度パス（FR-17a）: 生の積をそのまま計算してから目的スケールへ縮小する。
+    const workingType = widerOf(widerOf(l.type, r.type), rawType);
+    const lCast = castTo(l, workingType, ctx);
+    const rCast = castTo(r, workingType, ctx);
+    const rawValue = lCast.value !== undefined && rCast.value !== undefined ? lCast.value * rCast.value : undefined;
+    const raw: PlanNode = {
+      scale: naturalScale,
+      realRange,
+      type: workingType,
+      code: `${wrap(lCast)} * ${wrap(rCast)}`,
+      isAtom: false,
+      value: rawValue
+    };
+    return rescale(raw, targetScale, ctx);
+  }
+
+  // 完全精度の生の積（乗算前のスケールSa*Sbのまま）はどの型にも収まらない。
+  // ここで諦める前に、目的スケールでの最終結果自体は収まるかを確認する（収まらなければ
+  // 要求精度自体が値域に対して細かすぎるということなので、フォールバックでも救えない）。
+  if (!ctx.allowPrecisionFallback) {
+    throw new PlanError(`値域 [${rawRange.min}, ${rawRange.max}] が全てのデータ型の表現範囲を超えています（オーバーフロー回避不可能）`);
+  }
+  const finalRange = scaledIntRange(realRange, targetScale);
+  const finalType = pickMinimalType(finalRange);
+  if (!finalType) {
+    throw new PlanError(
+      `値域 [${finalRange.min}, ${finalRange.max}] は目的スケールでも全てのデータ型の表現範囲を超えています（オーバーフロー回避不可能。要求精度を下げる必要があります）`
+    );
+  }
+  // フォールバック: 右オペランドを先に目的スケール相当まで落としてから掛けることで、
+  // 乗算の途中経過（生の積）が目的スケールの範囲に収まるようにする（AとBの積を計算してから
+  // 縮小するのではなく、先にBを縮小してから掛ける）。この事前の縮小分だけ精度を犠牲にする。
+  // ただし、右オペランド単独への縮小（targetScale/l.scale）がスケール1未満になる場合、
+  // それは「小数点以下しか残らない」＝実質的に情報が全て失われる縮小しすぎであるため、
+  // 右オペランドはスケール1（整数の桁のみ残す）に留め、残りの縮小は左オペランド側で
+  // 吸収する（両者に無理なく分担させることで、どちらか一方が丸ごと0になる事態を避ける）。
+  let desiredRScale = targetScale.div(l.scale);
+  let lNeedsReduction = false;
+  if (desiredRScale.compare(Fraction.of(1)) < 0) {
+    desiredRScale = Fraction.of(1);
+    lNeedsReduction = true;
+  }
+  const rReduced = rescale(r, desiredRScale, ctx);
+  const lReduced = lNeedsReduction ? rescale(l, targetScale.div(desiredRScale), ctx) : l;
+  const workingType = widerOf(widerOf(lReduced.type, rReduced.type), finalType);
+  const lCast = castTo(lReduced, workingType, ctx);
+  const rCast = castTo(rReduced, workingType, ctx);
+  const value = lCast.value !== undefined && rCast.value !== undefined ? lCast.value * rCast.value : undefined;
+  ctx.precisionFallbackApplied = true;
+  return {
+    scale: targetScale,
     realRange,
     type: workingType,
     code: `${wrap(lCast)} * ${wrap(rCast)}`,
     isAtom: false,
-    value: rawValue
+    value
   };
-  return rescale(raw, targetScale, ctx);
 }
 
 /** 除算: 精度を失わないよう、除算前に (Sb*Sout/Sa) を乗算してから割る（FR-17a）。常に式全体の目的スケールへ正規化する。 */
@@ -444,6 +569,10 @@ function planCall(expr: Expr & { type: 'call' }, ctx: PlanContext): PlanNode {
   if (expr.args.length !== 1) {
     throw new PlanError(`関数 ${expr.name} は引数を1つ取る想定です`);
   }
+  // 呼び出し箇所の出現順インデックスを採番する（直接名指定・一般名記法いずれも対象。
+  // forcedFunctionChoiceの有無に関わらず常に同じ順序で増えるため、複数回の再計画をまたいで
+  // 同じ呼び出し箇所を安定して指し示せる）。
+  const callSiteIndex = ctx.nextCallSiteIndex++;
   const argNode = planNode(expr.args[0], ctx);
   const argRealRange = inferRealRange(expr.args[0], ctx.lookup, ctx.formulaExprCache);
 
@@ -457,13 +586,30 @@ function planCall(expr: Expr & { type: 'call' }, ctx: PlanContext): PlanNode {
     if (!mathKind) {
       throw new PlanError(`未対応の関数呼び出しです: ${expr.name}`);
     }
-    const selection = selectFunction(mathKind, argRealRange, argNode.scale, ctx.functionElements);
-    if (!selection) {
-      throw new PlanError(
-        `関数 '${expr.name}'（${mathKind}）について、値域・型・単位・倍率が適合する登録済み関数要素が見つかりません（FR-16）`
-      );
+    if (ctx.forcedFunctionChoice && ctx.forcedFunctionChoice.callSiteIndex === callSiteIndex) {
+      // 代替案の再計画: この呼び出し箇所だけ、自動選定を経ずに指定された関数要素を強制的に使う。
+      const forced = ctx.functionElements.find((f) => f.name === ctx.forcedFunctionChoice?.functionName);
+      if (!forced) {
+        throw new PlanError(`代替案の生成に失敗しました: 関数要素 '${ctx.forcedFunctionChoice.functionName}' が見つかりません`);
+      }
+      fn = forced;
+    } else {
+      const selection = selectFunction(mathKind, argRealRange, argNode.scale, ctx.functionElements);
+      if (!selection) {
+        throw new PlanError(
+          `関数 '${expr.name}'（${mathKind}）について、値域・型・単位・倍率が適合する登録済み関数要素が見つかりません（FR-16）`
+        );
+      }
+      fn = selection.element;
+      if (selection.alternatives.length > 0) {
+        ctx.functionAmbiguities.push({
+          callSiteIndex,
+          mathKind,
+          chosenName: fn.name,
+          alternativeNames: selection.alternatives.map((a) => a.name)
+        });
+      }
     }
-    fn = selection.element;
   }
 
   // 引数が別の関数呼び出しの結果であり、その戻り値の単位がこの関数の引数の単位と食い違う場合、
@@ -514,7 +660,17 @@ function planReferencedFormula(formulaEl: FormulaElement, ctx: PlanContext): { s
     notYetProposedReferences: ctx.notYetProposedReferences,
     typeNames: ctx.typeNames,
     unitConversionsInserted: [],
-    leafRealValue: ctx.leafRealValue
+    leafRealValue: ctx.leafRealValue,
+    // 参照先の式は別のASTを持つ独立した計画（コード自体は生成しない）のため、呼び出し箇所の
+    // 採番も強制選択も親から引き継がず、この場限りのものとして扱う（forcedFunctionChoiceは
+    // 親の式のcallSiteIndexを指すものであり、ここでは意味を持たないため設定しない）。
+    nextCallSiteIndex: 0,
+    functionAmbiguities: [],
+    decompositionStatements: [],
+    // 参照先の式のスケール・型推定はこの場限りの見積もりであり、フォールバックの適用有無を
+    // 呼び出し元へ伝える手段も無いため、ここでは常に無効（完全精度のみ）にしておく。
+    allowPrecisionFallback: false,
+    precisionFallbackApplied: false
   };
 
   const rootNatural = planNode(ast, childCtx);
@@ -604,9 +760,11 @@ export interface PlanFormulaResult {
   typeDiff?: { preferred: DataType; actual: DataType };
 }
 
-/** 式要素のルートを計画する。目的スケールへ正規化し、希望データ型で収まらなければ拡大する（FR-17, FR-18a）。 */
-export function planFormula(formulaExpr: Expr, preferredDataType: DataType, ctx: PlanContext): PlanFormulaResult {
-  const rootNatural = planNode(formulaExpr, ctx);
+/**
+ * 計画済みのルートノード（rootNatural）を、目的スケールへ正規化し、希望データ型で収まらなければ
+ * 拡大する（FR-17, FR-18a）。planFormula・planFormulaDecomposedの共通の仕上げ処理。
+ */
+function finalizeFormula(rootNatural: PlanNode, preferredDataType: DataType, ctx: PlanContext): PlanFormulaResult {
   const rootAtTargetScale = rescale(rootNatural, ctx.formulaTargetScale, ctx);
 
   const minimalType = rootAtTargetScale.type;
@@ -618,4 +776,55 @@ export function planFormula(formulaExpr: Expr, preferredDataType: DataType, ctx:
   }
   const finalNode = castTo(rootAtTargetScale, finalType, ctx);
   return { node: finalNode, typeDiff };
+}
+
+/** 式要素のルートを計画する。目的スケールへ正規化し、希望データ型で収まらなければ拡大する（FR-17, FR-18a）。 */
+export function planFormula(formulaExpr: Expr, preferredDataType: DataType, ctx: PlanContext): PlanFormulaResult {
+  const rootNatural = planNode(formulaExpr, ctx);
+  return finalizeFormula(rootNatural, preferredDataType, ctx);
+}
+
+/**
+ * 式のトップレベルが `+`/`-` の連鎖である場合、その各項（左結合の構文木を左から辿った際の
+ * 末端）を、符号（最初の項は常に'+'）とあわせて列挙する。連鎖でない場合は、式全体を
+ * 1項として返す（呼び出し側で「分解の余地なし」と判定できるよう、長さ1の配列になる）。
+ * 例: `a - b + c` は `(a - b) + c` と構文解析されるため、[{a,'+'},{b,'-'},{c,'+'}] を返す。
+ */
+function flattenAddSubChain(expr: Expr): { expr: Expr; sign: '+' | '-' }[] {
+  if (expr.type === 'binary' && (expr.op === '+' || expr.op === '-')) {
+    return [...flattenAddSubChain(expr.left), { expr: expr.right, sign: expr.op }];
+  }
+  return [{ expr, sign: '+' }];
+}
+
+/**
+ * 式のトップレベルの`+`/`-`の連鎖を、項ごとに中間変数へ分解して計画する（長い1文になりがちな
+ * 提案コードを読みやすくするためのオプション機能）。各項を独立にplanNodeで計画し、その結果を
+ * `ctx.decompositionStatements`へ1つずつ追加した上で、中間変数名を指す「原子」ノードへ置き換え、
+ * 通常通りplanAddSubで結合する。結合のスケール調整・型拡大ロジック自体は分解の有無で変わらないため、
+ * 最終的な値・型・スケールは分解してもしなくても同じになる（コードの形だけが変わる）。
+ * トップレベルが`+`/`-`の連鎖でない場合（項が1つしかない場合）は、分解の余地がないため
+ * 通常のplanFormulaと同じ結果を返す。
+ */
+export function planFormulaDecomposed(formulaExpr: Expr, preferredDataType: DataType, ctx: PlanContext): PlanFormulaResult {
+  const terms = flattenAddSubChain(formulaExpr);
+  if (terms.length < 2) {
+    return planFormula(formulaExpr, preferredDataType, ctx);
+  }
+
+  let combined: PlanNode | undefined;
+  for (const term of terms) {
+    const termNode = planNode(term.expr, ctx);
+    const tempName = nextTempName(ctx);
+    ctx.decompositionStatements.push({ tempName, type: termNode.type, code: termNode.code });
+    // 中間変数はすでにtermNodeの型そのものなので、参照する側から見ればキャスト不要な原子になる。
+    // preCastNodeは明示的にクリアする（設定されたままだと、castToの二重キャスト解消ロジックが
+    // 中間変数を経由せず元の式まで遡ってしまい、せっかく分解した中間変数を使わないコードに
+    // 化けてしまうため）。
+    const atom: PlanNode = { ...termNode, code: tempName, isAtom: true, preCastNode: undefined };
+    combined = combined === undefined ? atom : planAddSub(term.sign, combined, atom, ctx);
+  }
+
+  // terms.length >= 2 を保証しているため、combined は必ず代入されている
+  return finalizeFormula(combined as PlanNode, preferredDataType, ctx);
 }

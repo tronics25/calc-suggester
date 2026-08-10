@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import type { ProjectModel } from '../model/projectModel';
-import { generateCode, type GenerateSuccess } from '../codegen/generate';
+import { generateCode, type ForcedFunctionChoice, type GenerateSuccess } from '../codegen/generate';
+import type { DataType } from '../model/dataTypes';
 import type { ElementsTreeProvider } from './elementsTreeProvider';
 
 function nonce(): string {
@@ -33,7 +34,7 @@ function renderPreviewHtml(
   return `<div>${specLine}</div><div>${fixedPointLine}</div>`;
 }
 
-function renderHtml(webview: vscode.Webview, expression: string, result: GenerateSuccess): string {
+function renderHtml(webview: vscode.Webview, expression: string, result: GenerateSuccess, decomposeEnabled: boolean): string {
   const csp = webview.cspSource;
   const n = nonce();
   const typeDiff = result.typeDiff
@@ -50,6 +51,21 @@ function renderHtml(webview: vscode.Webview, expression: string, result: Generat
   const unitConversionNote =
     result.unitConversionsInserted.length > 0
       ? `<p class="info">単位変換を自動的に挿入しました:</p><ul>${result.unitConversionsInserted.map((n2) => `<li>${esc(n2)}</li>`).join('')}</ul>`
+      : '';
+  const overflowFallbackNote = result.overflowFallbackNote ? `<p class="warn">${esc(result.overflowFallbackNote)}</p>` : '';
+
+  // 複数案: この式に含まれる関数呼び出し（sin, sqrt等の一般名記法）について、条件を満たす
+  // 登録済み関数要素が複数あった場合、標準案（result本体）に加えて代替案(result.alternatives)を
+  // ラジオボタンで選択できるようにする。選択すると、コード欄・プレビュー欄・各種注意書きが
+  // その案の内容に切り替わる（登録内容自体は変更しない）。
+  const alternatives = result.alternatives ?? [];
+  const candidatesNote =
+    alternatives.length > 0
+      ? `<fieldset>
+          <legend>複数案（この式の関数呼び出しについて、条件を満たす登録済み関数要素が複数あります）</legend>
+          <label class="candidateRow"><input type="radio" name="candidate" value="-1" checked /> 標準案</label>
+          ${alternatives.map((a, i) => `<label class="candidateRow"><input type="radio" name="candidate" value="${i}" /> ${esc(a.label)}</label>`).join('')}
+        </fieldset>`
       : '';
 
   const inputRows = result.inputs
@@ -104,6 +120,8 @@ function renderHtml(webview: vscode.Webview, expression: string, result: Generat
   .rangeHint { opacity: 0.65; font-size: 12px; }
   #previewArea { margin-top: 8px; }
   #reloadStatus { font-size: 12px; opacity: 0.75; margin-top: 4px; }
+  .candidateRow { display: flex; align-items: center; gap: 6px; margin: 4px 0; font-size: 13px; }
+  .checkboxRow { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: 13px; }
 </style>
 </head>
 <body>
@@ -114,11 +132,13 @@ function renderHtml(webview: vscode.Webview, expression: string, result: Generat
   <div id="reloadStatus"></div>
   <label>使用式</label>
   <div id="expressionBox">${esc(expression)}</div>
-  <p>スケール: <code>${esc(result.resultScale)}</code> ／ 型: <code>${result.resultType}</code></p>
+  <p id="scaleTypeLine">スケール: <code>${esc(result.resultScale)}</code> ／ 型: <code>${result.resultType}</code></p>
   ${typeDiff}
-  ${zeroDivisionNote}
+  <div id="zeroDivisionNote">${zeroDivisionNote}</div>
   ${unproposedNote}
-  ${unitConversionNote}
+  <div id="unitConversionNote">${unitConversionNote}</div>
+  <div id="overflowFallbackNote">${overflowFallbackNote}</div>
+  ${candidatesNote}
 
   <fieldset>
     <legend>パラメータを入力して計算結果を確認（登録内容は変更されません）</legend>
@@ -126,6 +146,11 @@ function renderHtml(webview: vscode.Webview, expression: string, result: Generat
     <div id="previewActions"><button id="recompute">再計算</button></div>
     <div id="previewArea">${renderPreviewHtml(result.previewValue, result.previewError, result.fixedPointRawValue, result.fixedPointPreviewValue, result.fixedPointPreviewError)}</div>
   </fieldset>
+
+  <label class="checkboxRow">
+    <input type="checkbox" id="decompose" ${decomposeEnabled ? 'checked' : ''} />
+    長い式を項ごとに中間変数へ分解する（トップレベルの+/-のみ対象。値・型・スケールは変わりません）
+  </label>
 
   <label>提案されたコード（挿入前に編集できます）</label>
   <textarea id="code">${esc(result.statement)}</textarea>
@@ -138,8 +163,64 @@ function renderHtml(webview: vscode.Webview, expression: string, result: Generat
 <script nonce="${n}">
   const vscode = acquireVsCodeApi();
 
+  // --- 複数案（標準案 + result.alternatives）の選択 ---
+  const PRIMARY = ${JSON.stringify({
+    statement: result.statement,
+    resultType: result.resultType,
+    resultScale: result.resultScale,
+    previewValue: result.previewValue,
+    previewError: result.previewError,
+    fixedPointRawValue: result.fixedPointRawValue,
+    fixedPointPreviewValue: result.fixedPointPreviewValue,
+    fixedPointPreviewError: result.fixedPointPreviewError,
+    hasZeroDivisionGuard: result.hasZeroDivisionGuard,
+    unitConversionsInserted: result.unitConversionsInserted,
+    overflowFallbackNote: result.overflowFallbackNote
+  })};
+  const ALTERNATIVES = ${JSON.stringify(alternatives)};
+  // 現在選択中の案。null = 標準案。挿入・再計算はこの案を対象に行う。
+  let selectedCandidate = PRIMARY;
+  let selectedForcedChoice = null;
+
+  function updateCandidateDisplay(candidate) {
+    document.getElementById('code').value = candidate.statement;
+    document.getElementById('scaleTypeLine').innerHTML =
+      'スケール: <code>' + escHtml(candidate.resultScale) + '</code> ／ 型: <code>' + escHtml(candidate.resultType) + '</code>';
+    document.getElementById('zeroDivisionNote').innerHTML = candidate.hasZeroDivisionGuard
+      ? '<p class="warn">分母の値域に0が含まれる可能性があるため、if/elseでゼロ除算を回避するコードを提案しています。else側の代替値（既定0）はコード中のTODOコメントを確認し、必要に応じて見直してください。</p>'
+      : '';
+    document.getElementById('unitConversionNote').innerHTML = candidate.unitConversionsInserted.length > 0
+      ? '<p class="info">単位変換を自動的に挿入しました:</p><ul>' + candidate.unitConversionsInserted.map((n2) => '<li>' + escHtml(n2) + '</li>').join('') + '</ul>'
+      : '';
+    // 複数案（代替案）はオーバーフロー精度フォールバックの対象外のため、標準案以外を選んだ場合は
+    // この注意書きを消す（標準案に戻せば再び表示される）。
+    document.getElementById('overflowFallbackNote').innerHTML = candidate.overflowFallbackNote
+      ? '<p class="warn">' + escHtml(candidate.overflowFallbackNote) + '</p>'
+      : '';
+    updatePreviewArea(candidate.previewValue, candidate.previewError, candidate.fixedPointRawValue, candidate.fixedPointPreviewValue, candidate.fixedPointPreviewError);
+  }
+
+  document.querySelectorAll('input[name="candidate"]').forEach((radio) => {
+    radio.addEventListener('change', () => {
+      const idx = Number(radio.value);
+      if (idx === -1) {
+        selectedCandidate = PRIMARY;
+        selectedForcedChoice = null;
+      } else {
+        selectedCandidate = ALTERNATIVES[idx];
+        selectedForcedChoice = selectedCandidate.forcedChoice;
+      }
+      updateCandidateDisplay(selectedCandidate);
+    });
+  });
+
   document.getElementById('insert').addEventListener('click', () => {
-    vscode.postMessage({ type: 'insert', code: document.getElementById('code').value });
+    vscode.postMessage({
+      type: 'insert',
+      code: document.getElementById('code').value,
+      resultScale: selectedCandidate.resultScale,
+      resultType: selectedCandidate.resultType
+    });
   });
   document.getElementById('reject').addEventListener('click', () => {
     vscode.postMessage({ type: 'reject' });
@@ -152,6 +233,14 @@ function renderHtml(webview: vscode.Webview, expression: string, result: Generat
     vscode.postMessage({ type: 'reload' });
   });
 
+  const decomposeCheckbox = document.getElementById('decompose');
+  let decomposeCheckedBeforeToggle = decomposeCheckbox.checked;
+  decomposeCheckbox.addEventListener('change', () => {
+    decomposeCheckbox.disabled = true;
+    document.getElementById('reloadStatus').textContent = '再生成中...';
+    vscode.postMessage({ type: 'setDecompose', value: decomposeCheckbox.checked });
+  });
+
   const recomputeButton = document.getElementById('recompute');
   if (recomputeButton) {
     recomputeButton.addEventListener('click', () => {
@@ -161,7 +250,8 @@ function renderHtml(webview: vscode.Webview, expression: string, result: Generat
         const v = Number(el.value);
         if (name && !Number.isNaN(v)) values[name] = v;
       });
-      vscode.postMessage({ type: 'recompute', values });
+      // 現在選択中の案（標準案 or 代替案）を対象にプレビューを再計算する
+      vscode.postMessage({ type: 'recompute', values, forcedChoice: selectedForcedChoice });
     });
   }
 
@@ -169,22 +259,28 @@ function renderHtml(webview: vscode.Webview, expression: string, result: Generat
     return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   }
 
+  function updatePreviewArea(previewValue, previewError, fixedPointRawValue, fixedPointPreviewValue, fixedPointPreviewError) {
+    const area = document.getElementById('previewArea');
+    const specLine =
+      previewValue !== undefined
+        ? '仕様上の計算結果（実数）: <code>' + previewValue + '</code>'
+        : '<span class="warn">仕様上の計算結果を取得できませんでした: ' + escHtml(previewError || '') + '</span>';
+    const fixedPointLine =
+      fixedPointRawValue !== undefined
+        ? '実行結果シミュレーション（変数に実際に格納される値）: <code>' + fixedPointRawValue + '</code>' +
+          (fixedPointPreviewValue !== undefined ? ' <span class="info">（実数換算: ' + fixedPointPreviewValue + '）</span>' : '')
+        : '<span class="warn">実行結果シミュレーションを取得できませんでした: ' + escHtml(fixedPointPreviewError || '') + '</span>';
+    area.innerHTML = '<div>' + specLine + '</div><div>' + fixedPointLine + '</div>';
+  }
+
   window.addEventListener('message', (event) => {
     const msg = event.data;
     if (msg.type === 'previewUpdate') {
-      const area = document.getElementById('previewArea');
-      const specLine =
-        msg.previewValue !== undefined
-          ? '仕様上の計算結果（実数）: <code>' + msg.previewValue + '</code>'
-          : '<span class="warn">仕様上の計算結果を取得できませんでした: ' + escHtml(msg.previewError || '') + '</span>';
-      const fixedPointLine =
-        msg.fixedPointRawValue !== undefined
-          ? '実行結果シミュレーション（変数に実際に格納される値）: <code>' + msg.fixedPointRawValue + '</code>' +
-            (msg.fixedPointPreviewValue !== undefined ? ' <span class="info">（実数換算: ' + msg.fixedPointPreviewValue + '）</span>' : '')
-          : '<span class="warn">実行結果シミュレーションを取得できませんでした: ' + escHtml(msg.fixedPointPreviewError || '') + '</span>';
-      area.innerHTML = '<div>' + specLine + '</div><div>' + fixedPointLine + '</div>';
+      updatePreviewArea(msg.previewValue, msg.previewError, msg.fixedPointRawValue, msg.fixedPointPreviewValue, msg.fixedPointPreviewError);
     } else if (msg.type === 'reloadFailed') {
       reloadButton.disabled = false;
+      decomposeCheckbox.disabled = false;
+      decomposeCheckbox.checked = decomposeCheckedBeforeToggle;
       document.getElementById('reloadStatus').textContent = '再読み込みに失敗しました: ' + msg.message;
     }
   });
@@ -199,7 +295,10 @@ export function showSuggestionPanel(
   treeProvider: ElementsTreeProvider,
   formulaName: string
 ): void {
-  const result0 = generateCode(formulaName, model);
+  // 分解モード（トップレベルの+/-を項ごとに中間変数へ分解する提案。既定オフ、パネル上の
+  // チェックボックスで手動で切り替える）。
+  let decomposeEnabled = false;
+  const result0 = generateCode(formulaName, model, { decompose: decomposeEnabled });
   // Webviewパネルにフォーカスが移ると vscode.window.activeTextEditor が一時的に
   // 取得できなくなる場合があるため、パネルを開く前の最後のテキストエディタも保持しておき、
   // 挿入時に activeTextEditor が取れない場合のフォールバックとして使う。
@@ -245,12 +344,23 @@ export function showSuggestionPanel(
     return el && el.kind === 'formula' ? el.expression : '';
   };
 
-  panel.webview.html = renderHtml(panel.webview, currentExpression(), result);
+  panel.webview.html = renderHtml(panel.webview, currentExpression(), result, decomposeEnabled);
 
   panel.onDidDispose(() => revertProposalIfUndecided());
 
   panel.webview.onDidReceiveMessage(
-    async (msg: { type: string; code?: string; values?: Record<string, number> }) => {
+    async (msg: {
+      type: string;
+      code?: string;
+      values?: Record<string, number>;
+      /** 挿入・記録対象として選択中の案（標準案 or 代替案）のスケール・型。未指定なら標準案のものを使う。 */
+      resultScale?: string;
+      resultType?: DataType;
+      /** 選択中の案が代替案の場合、その案を再現するための指定（プレビュー再計算にそのまま渡す）。 */
+      forcedChoice?: ForcedFunctionChoice | null;
+      /** 'setDecompose' メッセージでの分解モードのオン/オフ。 */
+      value?: boolean;
+    }) => {
       if (msg.type === 'reject') {
         decided = true;
         revertProposalIfUndecided();
@@ -262,7 +372,7 @@ export function showSuggestionPanel(
         // 登録内容（値域・スケール・参照先の式等）が、パネルを開いた後に変更されている
         // 可能性があるため、最新の状態で提案コードを再生成する（FR: 提案パネルの再読み込み）。
         model.reload();
-        const fresh = generateCode(formulaName, model);
+        const fresh = generateCode(formulaName, model, { decompose: decomposeEnabled });
         if (fresh.status === 'blocked') {
           void panel.webview.postMessage({ type: 'reloadFailed', message: fresh.message });
           return;
@@ -274,7 +384,27 @@ export function showSuggestionPanel(
           resultType: result.resultType
         });
         treeProvider.refresh();
-        panel.webview.html = renderHtml(panel.webview, currentExpression(), result);
+        panel.webview.html = renderHtml(panel.webview, currentExpression(), result, decomposeEnabled);
+        return;
+      }
+
+      if (msg.type === 'setDecompose') {
+        // 分解モード（トップレベルの+/-を項ごとに中間変数へ分解する提案）の切り替え。
+        // 選択中だった代替案（複数案）は、分解の有無で候補の組み合わせが変わるため標準案に戻す。
+        decomposeEnabled = !!msg.value;
+        const fresh = generateCode(formulaName, model, { decompose: decomposeEnabled });
+        if (fresh.status === 'blocked') {
+          void panel.webview.postMessage({ type: 'reloadFailed', message: fresh.message });
+          return;
+        }
+        result = fresh;
+        model.setGenerationState(formulaName, {
+          status: 'proposed',
+          resultScale: result.resultScale,
+          resultType: result.resultType
+        });
+        treeProvider.refresh();
+        panel.webview.html = renderHtml(panel.webview, currentExpression(), result, decomposeEnabled);
         return;
       }
 
@@ -282,7 +412,8 @@ export function showSuggestionPanel(
         try {
           // 入力欄の値で仕様上の計算結果・固定小数点シミュレーションの両方を再計算する。
           // 登録内容・生成されるコード（statement）自体はこの再計算では変更しない。
-          const recomputed = generateCode(formulaName, model, msg.values ?? {});
+          // forcedChoiceが指定されていれば、選択中の代替案を対象に再計算する。
+          const recomputed = generateCode(formulaName, model, { overrides: msg.values ?? {}, forcedChoice: msg.forcedChoice ?? undefined });
           if (recomputed.status === 'ok') {
             void panel.webview.postMessage({
               type: 'previewUpdate',
@@ -327,10 +458,13 @@ export function showSuggestionPanel(
       }
 
       decided = true;
+      // 選択中の案（標準案 or 代替案）のスケール・型で記録する。代替案の関数を選んだ状態で
+      // 挿入した場合、そのコードが実際に使っているスケール・型を正しく記録しないと、
+      // この式を参照する他の式（FR-19）が誤った前提でコード生成してしまう。
       model.setGenerationState(formulaName, {
         status: 'inserted',
-        resultScale: result.resultScale,
-        resultType: result.resultType
+        resultScale: msg.resultScale ?? result.resultScale,
+        resultType: msg.resultType ?? result.resultType
       });
       treeProvider.refresh();
       panel.dispose();

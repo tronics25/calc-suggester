@@ -8,6 +8,8 @@ import { openElementForm } from '../views/elementForm';
 import { showSuggestionPanel } from '../views/suggestionPanel';
 import type { BookmarkDecorationManager } from '../providers/bookmarkDecorations';
 import { BookmarkCaptureController } from './bookmarkCapture';
+import { createBookmark } from '../bookmarks/bookmarkManager';
+import { findEnclosingFunctionRange, findDeclarationLines } from '../bookmarks/autoBookmark';
 import { editField } from './editField';
 import { isValidCIdentifier, validateElement } from '../model/validation';
 import { ALL_DATA_TYPES, C_TYPE_NAMES, type DataType } from '../model/dataTypes';
@@ -209,6 +211,14 @@ export function registerCommands(
     openElementForm(context, model, () => treeProvider.refresh(), { mode: 'edit', element: el, defaultComponentId: el.componentId });
   });
 
+  // ツリーのノードではなく要素名だけを起点に編集フォームを開く（CodeLens等、ツリー外からの利用向け）。
+  sub('calcSuggester.editElementByName', (name?: unknown) => {
+    if (typeof name !== 'string') return;
+    const el = model.get(name);
+    if (!el) return;
+    openElementForm(context, model, () => treeProvider.refresh(), { mode: 'edit', element: el, defaultComponentId: el.componentId });
+  });
+
   sub('calcSuggester.deleteElement', async (arg?: unknown) => {
     const node = asElementNode(arg);
     if (!node || node.element.kind === 'unregistered') return;
@@ -276,6 +286,72 @@ export function registerCommands(
     treeProvider.refresh();
     const editor = vscode.window.activeTextEditor;
     if (editor) decorations.updateDecorations(editor);
+  });
+
+  // 「コードブロック＝関数」という運用の前提を利用し、カーソル位置を含む関数本体らしき範囲を
+  // 波括弧の対応関係から見積もり、選択したコードブロックの要素名が現れる宣言らしい行を
+  // 自動検出してブックマークを一括設定する（厳密なC構文解析ではない簡易ヒューリスティック）。
+  sub('calcSuggester.autoBookmarkInFunction', async () => {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) {
+      void vscode.window.showErrorMessage('エディタが開かれていません。C言語のファイルを開き、関数内にカーソルを置いてから実行してください。');
+      return;
+    }
+    const document = editor.document;
+    const lines = Array.from({ length: document.lineCount }, (_, i) => document.lineAt(i).text);
+    const range = findEnclosingFunctionRange(lines, editor.selection.active.line);
+    if (!range) {
+      void vscode.window.showErrorMessage(
+        'カーソル位置を囲む関数の本体（波括弧）を特定できませんでした。関数の中にカーソルを置いてから実行してください。'
+      );
+      return;
+    }
+
+    const blockOptions = model
+      .getComponents()
+      .flatMap((component) =>
+        model.getComponentBlocks(component.id).map((block) => ({
+          label: block.name,
+          description: component.id === '' ? '(プロジェクトルート)' : component.id,
+          componentId: component.id,
+          blockName: block.name
+        }))
+      );
+    if (blockOptions.length === 0) {
+      void vscode.window.showErrorMessage('コードブロックが登録されていません。先にコードブロックを作成し、要素を登録してください。');
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(blockOptions, {
+      placeHolder: 'この関数に対応するコードブロックを選択してください'
+    });
+    if (!picked) return;
+
+    const targetNames = model
+      .getAllElements()
+      .filter((e) => e.componentId === picked.componentId && e.blockName === picked.blockName)
+      .map((e) => e.name);
+    if (targetNames.length === 0) {
+      void vscode.window.showInformationMessage(`コードブロック '${picked.blockName}' には要素が登録されていません。`);
+      return;
+    }
+
+    const matches = findDeclarationLines(lines, range, targetNames);
+    if (matches.length === 0) {
+      void vscode.window.showInformationMessage('宣言らしき行を1件も検出できませんでした。');
+      return;
+    }
+
+    for (const match of matches) {
+      const el = model.get(match.elementName);
+      if (!el) continue;
+      const bookmark = createBookmark(model.getRootDir(), document.uri.fsPath, match.line, match.lineText);
+      model.upsertElement({ ...el, bookmark });
+    }
+    treeProvider.refresh();
+    decorations.updateDecorations(editor);
+    void vscode.window.showInformationMessage(
+      `${matches.length}件のブックマークを自動設定しました: ${matches.map((m) => m.elementName).join(', ')}`
+    );
   });
 
   sub('calcSuggester.registerComponent', async (arg?: unknown) => {
