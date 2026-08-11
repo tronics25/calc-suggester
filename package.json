@@ -2,7 +2,7 @@
   "name": "calc-suggester",
   "displayName": "固定小数点演算コード提案ツール",
   "description": "C言語向け固定小数点演算コード提案ツール（要求精度を満たしオーバーフローを回避した固定小数点演算コードの提案）",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "engines": {
     "vscode": "^1.85.0"
@@ -178,7 +178,7 @@
         },
         {
           "command": "calcSuggester.suggestCode",
-          "when": "view == calcSuggester.elements && viewItem == element-formula",
+          "when": "view == calcSuggester.elements && viewItem =~ /^element-formula(-bookmarked)?$/",
           "group": "inline@2"
         },
         {
